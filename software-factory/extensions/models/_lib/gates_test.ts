@@ -655,6 +655,35 @@ Deno.test("human-approval (bound): a rejection blocks only its own subject", asy
   assert(approvedAfterRework.pass, approvedAfterRework.reasons.join("; "));
 });
 
+Deno.test("human-approval (bound): approval cannot override a rejection of the same subject", async () => {
+  const digest = await currentDigest();
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [
+          boundApproval(digest, {
+            decision: "rejected",
+            actor: "adam",
+            note: "first concern",
+          }),
+          boundApproval(digest, {
+            decision: "rejected",
+            actor: "lee",
+            note: "needs tests",
+          }),
+          boundApproval(digest, { decision: "approved", actor: "sam" }),
+        ],
+      ]],
+    }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons[0], "rejected by lee: needs tests");
+});
+
 Deno.test("human-approval (bound): a rejection of an older subject does not block the new one", async () => {
   // Ordering matters: the rejection is the *latest* record, but it is about a
   // subject that no longer exists. Latest-wins would wrongly block here.
@@ -765,6 +794,26 @@ Deno.test("human-approval: an unbound gate keeps its original semantics", async 
       approvals: [[
         "ship-approval",
         [boundApproval(digest, { decision: "approved" })],
+      ]],
+    }),
+  );
+  assert(result.pass, result.reasons.join("; "));
+});
+
+Deno.test("human-approval: a later approval still clears an unbound rejection", async () => {
+  const gate: GateSpec = {
+    type: "human-approval",
+    config: { id: "ship-approval" },
+  };
+  const result = await run(
+    gate,
+    makeContext({
+      approvals: [[
+        "ship-approval",
+        [
+          approval({ decision: "rejected", note: "rework" }),
+          approval({ decision: "approved" }),
+        ],
       ]],
     }),
   );

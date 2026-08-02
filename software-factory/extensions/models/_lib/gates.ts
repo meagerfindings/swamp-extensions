@@ -273,12 +273,12 @@ async function humanApproval(
   const matching = records.filter(
     (r) => r.subjectStatus === "bound" && r.subject?.digest === current.digest,
   );
-  const latestMatching = matching[matching.length - 1];
-  if (latestMatching !== undefined && latestMatching.decision === "rejected") {
+  const rejection = latestMatchingRejection(matching, current.digest);
+  if (rejection !== undefined) {
     return fail(
       gate,
-      `'${id}' was rejected by ${latestMatching.actor}${
-        latestMatching.note !== undefined ? `: ${latestMatching.note}` : ""
+      `'${id}' was rejected by ${rejection.actor}${
+        rejection.note !== undefined ? `: ${rejection.note}` : ""
       } for this exact subject (${
         shortDigest(current.digest)
       }) — change the subject (re-record ${
@@ -331,6 +331,17 @@ async function humanApproval(
     );
   }
   return fail(gate, ...reasons);
+}
+
+/** The most recent rejection that remains in force for an exact subject. */
+export function latestMatchingRejection(
+  records: ApprovalRecord[],
+  digest: string,
+): ApprovalRecord | undefined {
+  return records.findLast((r) =>
+    r.decision === "rejected" && r.subjectStatus === "bound" &&
+    r.subject?.digest === digest
+  );
 }
 
 function unboundApproval(

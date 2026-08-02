@@ -76,7 +76,11 @@ import {
   workItemSlug,
 } from "./_lib/run_data.ts";
 import type { CelEnvironmentLike, GateContext } from "./_lib/gates.ts";
-import { evaluateTransitionGates, shortDigest } from "./_lib/gates.ts";
+import {
+  evaluateTransitionGates,
+  latestMatchingRejection,
+  shortDigest,
+} from "./_lib/gates.ts";
 import type { ApprovalSubject } from "./_lib/approval_subject.ts";
 import {
   approvalGatesInScope,
@@ -782,6 +786,8 @@ interface ApprovalGateStatus {
   minApprovals: number;
   /** Approvals in force for the current subject (bound) or slot (unbound). */
   approvals: number;
+  /** Latest rejection still in force for the current exact subject. */
+  rejection?: { actor: string; note?: string };
   subject?: {
     algorithm: string;
     manifestVersion: string;
@@ -871,15 +877,19 @@ async function buildApprovalSubjects(
         r.subjectStatus === "bound" && r.subject?.digest === current.digest,
     );
     const approvals = matching.filter((r) => r.decision === "approved").length;
+    const rejection = latestMatchingRejection(matching, current.digest);
     out.push({
       gateId,
       transitions: transitionNames,
       bound: true,
       satisfied: current.missing.length === 0 &&
         approvals >= minApprovals &&
-        matching[matching.length - 1]?.decision !== "rejected",
+        rejection === undefined,
       minApprovals,
       approvals,
+      rejection: rejection === undefined
+        ? undefined
+        : { actor: rejection.actor, note: rejection.note },
       subject: {
         algorithm: current.algorithm,
         manifestVersion: current.manifest.manifestVersion,

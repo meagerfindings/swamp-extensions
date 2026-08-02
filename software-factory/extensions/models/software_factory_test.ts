@@ -1624,6 +1624,52 @@ Deno.test("reject (bound): blocks only the rejected subject; rework clears it", 
   assertEquals(latest(harness, "state-TEST-1").stageId, "implementing");
 });
 
+Deno.test("reject (bound): approval of the same digest stays blocked until the subject changes", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.reject.execute(
+    {
+      workItem: WI,
+      gateId: "plan-approval",
+      actor: "adam",
+      note: "missing coverage",
+    },
+    harness.context,
+  );
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "sam" },
+    harness.context,
+  );
+
+  const blocked = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(blocked.message, "rejected by adam: missing coverage");
+
+  await model.methods.status.execute({ workItem: WI }, harness.context);
+  const gate = (statusJson(harness).approvalGates as Record<string, unknown>[])
+    .find((g) => g.gateId === "plan-approval")!;
+  assertEquals(gate.satisfied, false);
+  assertEquals(gate.approvals, 1);
+  assertEquals(gate.rejection, { actor: "adam", note: "missing coverage" });
+
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: { summary: "coverage added" },
+    },
+    harness.context,
+  );
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "sam" },
+    harness.context,
+  );
+  await advance(harness, "approve");
+  assertEquals(latest(harness, "state-TEST-1").stageId, "implementing");
+});
+
 Deno.test("approve (bound): refuses to decide before the subject exists", async () => {
   // An approval must name what it approves. Deciding against a half-recorded
   // subject would produce a digest that no complete subject can ever match.
