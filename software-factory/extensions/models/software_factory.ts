@@ -16,6 +16,7 @@
 
 import { z } from "npm:zod@4.3.6";
 import type {
+  ApprovalSubjectSpec,
   FactoryArguments,
   StageSpec,
   TransitionSpec,
@@ -75,7 +76,14 @@ import {
   workItemSlug,
 } from "./_lib/run_data.ts";
 import type { CelEnvironmentLike, GateContext } from "./_lib/gates.ts";
-import { evaluateTransitionGates } from "./_lib/gates.ts";
+import { evaluateTransitionGates, shortDigest } from "./_lib/gates.ts";
+import type { ApprovalSubject } from "./_lib/approval_subject.ts";
+import {
+  approvalGatesInScope,
+  computeApprovalSubject,
+  describeSubject,
+  resolveSubjectSpec,
+} from "./_lib/approval_subject.ts";
 import type { BindingEnvironmentLike } from "./_lib/bindings.ts";
 import { prepareBindingEnvironment, resolveBindings } from "./_lib/bindings.ts";
 import { renderMermaid, renderTables } from "./_lib/mermaid.ts";
@@ -319,6 +327,19 @@ function requiresDispatch(
     (stage.transitions ?? []).some((t) => t.name === transitionName);
 }
 
+/**
+ * Definition identity for approval-subject digests. Both fields must be
+ * present to be meaningful — a name without a version (or vice versa) would
+ * make the digest depend on how much the harness happened to supply.
+ */
+function definitionIdentity(
+  context: Ctx,
+): { name: string; version: number } | undefined {
+  const definition = context.definition;
+  if (definition === undefined) return undefined;
+  return { name: definition.name, version: definition.version };
+}
+
 function gateContextFrom(
   context: Ctx,
   args: FactoryArguments,
@@ -335,6 +356,7 @@ function gateContextFrom(
     workItemSlug: slug,
     now: new Date(),
     selfName: context.definition?.name,
+    definition: definitionIdentity(context),
     createCelEnvironment: context.createCelEnvironment,
     queryData: queryDataFrom(context),
     dataRepository: context.dataRepository,
@@ -535,6 +557,15 @@ const WorkItemArg = z.string().min(1).describe(
   "Work item this call is scoped to (issue id, ticket URL, anything)",
 );
 
+/**
+ * Disambiguates which gate a decision binds to when one approval id gates
+ * several transitions from the current stage with different subjects. Needed
+ * only in that case; `approve`/`reject` say so explicitly when it applies.
+ */
+const TransitionArg = z.string().min(1).optional().describe(
+  "Transition whose gate this decision is for — only needed when one approval id gates several transitions with different subjects",
+);
+
 // ---------------------------------------------------------------------------
 // Status rendering
 // ---------------------------------------------------------------------------
@@ -580,6 +611,19 @@ async function buildStatus(
       })),
     });
   }
+
+  // Subject binding for every human-approval gate reachable from here: what a
+  // human would be approving right now, and what the run has already decided
+  // about it. This is what makes an approval reviewable before it is given —
+  // the human (or the driver relaying to them) sees the exact digest and the
+  // records behind it, not just "approval required".
+  const approvalGates = await buildApprovalSubjects(
+    context,
+    args,
+    state,
+    view,
+    workItem,
+  );
 
   // Context manifest: everything recorded or declared, with roles.
   const subjects = new Set(
@@ -723,7 +767,145 @@ async function buildStatus(
     contextManifest: manifest,
     cycles,
     pendingApprovals,
+    // Per-approval-gate subject binding: for bound gates, the digest and
+    // manifest a decision taken right now would carry; for unbound gates, an
+    // explicit `bound: false` so a reader never has to infer it from absence.
+    approvalGates,
   };
+}
+
+interface ApprovalGateStatus {
+  gateId: string;
+  transitions: string[];
+  bound: boolean;
+  satisfied: boolean;
+  minApprovals: number;
+  /** Approvals in force for the current subject (bound) or slot (unbound). */
+  approvals: number;
+  subject?: {
+    algorithm: string;
+    manifestVersion: string;
+    digest: string;
+    selects: { artifacts: string[]; evidence: string[] };
+    manifest: Record<string, unknown>;
+    /** Selected records not yet recorded — the subject is incomplete. */
+    missing: { kind: string; name: string }[];
+  };
+  /** Decisions on this gate this cycle that do not bind the current subject. */
+  staleDecisions: {
+    actor: string;
+    decision: string;
+    subjectStatus: string;
+    digest?: string;
+  }[];
+}
+
+/**
+ * Subject state for every human-approval gate reachable from the current
+ * stage. Gates sharing an id across transitions with the same subject are one
+ * entry (they are the same decision); differing subjects are reported per
+ * transition so the ambiguity is visible in `status` rather than only at
+ * `approve` time.
+ */
+async function buildApprovalSubjects(
+  context: Ctx,
+  args: FactoryArguments,
+  state: RunState,
+  view: RunView,
+  workItem: string,
+): Promise<ApprovalGateStatus[]> {
+  const stage = findStage(args, state.stageId);
+  if (stage === undefined) return [];
+  const cycle = currentCycle(state);
+
+  const ids: string[] = [];
+  for (const t of transitionsFrom(args, stage)) {
+    for (const gate of t.gates ?? []) {
+      if (gate.type === "human-approval" && !ids.includes(gate.config.id)) {
+        ids.push(gate.config.id);
+      }
+    }
+  }
+
+  const out: ApprovalGateStatus[] = [];
+  for (const gateId of ids) {
+    const inScope = approvalGatesInScope(args, state.stageId, gateId);
+    const { spec, ambiguous } = resolveSubjectSpec(inScope);
+    const transitionNames = inScope.map((g) => g.transition.name);
+    const minApprovals = Math.max(
+      ...inScope.map((g) => g.gate.config.minApprovals ?? 1),
+    );
+    const decisions = (view.approvals.get(gateId) ?? []).filter(
+      (r) => r.stageId === state.stageId && r.cycle === cycle,
+    );
+
+    // An ambiguous id has no single subject to show; the graph check reports
+    // it as a definition error, so surface the shape without a digest.
+    if (spec === undefined || ambiguous.length > 0) {
+      const approvals = decisions.filter(
+        (r) => r.decision === "approved",
+      ).length;
+      out.push({
+        gateId,
+        transitions: transitionNames,
+        bound: false,
+        satisfied: approvals >= minApprovals &&
+          decisions[decisions.length - 1]?.decision !== "rejected",
+        minApprovals,
+        approvals,
+        staleDecisions: [],
+      });
+      continue;
+    }
+
+    const current = await computeApprovalSubject({
+      gateId,
+      subject: spec,
+      workItem,
+      state,
+      view,
+      definition: definitionIdentity(context),
+    });
+    const matching = decisions.filter(
+      (r) =>
+        r.subjectStatus === "bound" && r.subject?.digest === current.digest,
+    );
+    const approvals = matching.filter((r) => r.decision === "approved").length;
+    out.push({
+      gateId,
+      transitions: transitionNames,
+      bound: true,
+      satisfied: current.missing.length === 0 &&
+        approvals >= minApprovals &&
+        matching[matching.length - 1]?.decision !== "rejected",
+      minApprovals,
+      approvals,
+      subject: {
+        algorithm: current.algorithm,
+        manifestVersion: current.manifest.manifestVersion,
+        digest: current.digest,
+        selects: {
+          artifacts: spec.artifacts ?? [],
+          evidence: spec.evidence ?? [],
+        },
+        manifest: current.manifest as unknown as Record<string, unknown>,
+        missing: current.missing,
+      },
+      staleDecisions: decisions
+        .filter(
+          (r) =>
+            r.subjectStatus !== "bound" ||
+            r.subject?.digest !== current.digest,
+        )
+        .map((r) => ({
+          actor: r.actor,
+          decision: r.decision,
+          subjectStatus: r.subjectStatus ?? "unbound",
+          digest: r.subject?.digest,
+        })),
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1662,12 +1844,13 @@ export const model = {
 
     approve: {
       description:
-        "Record a human approval for a human-approval gate or a cycle-override. Only call on explicit human instruction.",
+        "Record a human approval for a human-approval gate or a cycle-override. When the gate declares a subject, the approval is bound to a digest of exactly those artifact/evidence records, so a later mutation invalidates it. Only call on explicit human instruction.",
       arguments: z.object({
         workItem: WorkItemArg,
         gateId: z.string(),
         actor: z.string().describe("Who approved (a human identity)"),
         note: z.string().optional(),
+        transition: TransitionArg,
       }),
       execute: async (
         methodArgs: {
@@ -1675,6 +1858,7 @@ export const model = {
           gateId: string;
           actor: string;
           note?: string;
+          transition?: string;
         },
         context: Ctx,
       ) => {
@@ -1687,12 +1871,13 @@ export const model = {
 
     reject: {
       description:
-        "Record a human rejection for a human-approval gate, with a reason.",
+        "Record a human rejection for a human-approval gate, with a reason. When the gate declares a subject, the rejection is bound to that exact subject — reworking it clears the block; re-seeking approval on the same subject does not.",
       arguments: z.object({
         workItem: WorkItemArg,
         gateId: z.string(),
         actor: z.string(),
         note: z.string().describe("Why this was rejected"),
+        transition: TransitionArg,
       }),
       execute: async (
         methodArgs: {
@@ -1700,6 +1885,7 @@ export const model = {
           gateId: string;
           actor: string;
           note: string;
+          transition?: string;
         },
         context: Ctx,
       ) => {
@@ -2029,6 +2215,7 @@ async function recordDecision(
     gateId: string;
     actor: string;
     note?: string;
+    transition?: string;
     decision: "approved" | "rejected";
   },
 ): Promise<{ dataHandles: { name: string }[] }> {
@@ -2055,6 +2242,15 @@ async function recordDecision(
     );
   }
 
+  // Bind the decision to what is being decided *on*, when the gate says so.
+  // The subject is computed here, from recorded data — never supplied by the
+  // caller — so a decision can only ever attest to what the factory itself
+  // sees. Cycle overrides are structural (they grant an entry, not a product)
+  // and carry no subject.
+  const subject = isOverride
+    ? undefined
+    : await subjectForDecision(context, args, state, view, workItem, decision);
+
   const record: ApprovalRecord = {
     gateId: decision.gateId,
     workItem,
@@ -2064,6 +2260,15 @@ async function recordDecision(
     stageId: state.stageId,
     cycle: currentCycle(state),
     decidedAt: new Date().toISOString(),
+    subjectStatus: subject !== undefined ? "bound" : "unbound",
+    subject: subject !== undefined
+      ? {
+        digest: subject.digest,
+        algorithm: subject.algorithm,
+        manifestVersion: subject.manifest.manifestVersion,
+        manifest: subject.manifest as unknown as Record<string, unknown>,
+      }
+      : undefined,
   };
   const handles = [];
   handles.push(
@@ -2078,21 +2283,112 @@ async function recordDecision(
       event: decision.decision,
       stageId: state.stageId,
       summary: `${decision.actor} ${decision.decision} '${decision.gateId}'` +
+        (subject !== undefined
+          ? ` (subject ${shortDigest(subject.digest)})`
+          : "") +
         (decision.note !== undefined ? `: ${decision.note}` : ""),
       payload: {
         gateId: decision.gateId,
         actor: decision.actor,
         note: decision.note,
+        // The journal is the durable audit: record what was bound, not just
+        // that something was. The manifest lives on the approval record.
+        subjectStatus: record.subjectStatus,
+        subjectDigest: subject?.digest,
+        subjectAlgorithm: subject?.algorithm,
+        subjectManifestVersion: subject?.manifest.manifestVersion,
       },
     }),
   );
-  context.logger.info("{actor} {decision} '{gateId}' for '{workItem}'", {
-    actor: decision.actor,
-    decision: decision.decision,
-    gateId: decision.gateId,
-    workItem,
-  });
+  context.logger.info(
+    "{actor} {decision} '{gateId}' for '{workItem}'{binding}",
+    {
+      actor: decision.actor,
+      decision: decision.decision,
+      gateId: decision.gateId,
+      workItem,
+      binding: subject !== undefined
+        ? ` bound to ${describeSubject(subject.spec)} (subject ${
+          shortDigest(subject.digest)
+        })`
+        : "",
+    },
+  );
   return { dataHandles: handles };
+}
+
+/**
+ * The subject a decision binds to, or undefined when the gate is unbound.
+ *
+ * Resolution is scoped to the gates reachable from the run's *current* stage:
+ * a decision recorded now can only ever be consumed by one of those, so those
+ * are the configs it must agree with. When several disagree, we refuse rather
+ * than pick — an approval bound to the wrong subject is worse than no approval.
+ */
+async function subjectForDecision(
+  context: Ctx,
+  args: FactoryArguments,
+  state: RunState,
+  view: RunView,
+  workItem: string,
+  decision: { gateId: string; transition?: string },
+): Promise<(ApprovalSubject & { spec: ApprovalSubjectSpec }) | undefined> {
+  let inScope = approvalGatesInScope(args, state.stageId, decision.gateId);
+
+  if (decision.transition !== undefined) {
+    const narrowed = inScope.filter(
+      (g) => g.transition.name === decision.transition,
+    );
+    if (narrowed.length === 0) {
+      const names = inScope.map((g) => g.transition.name).join(", ") ||
+        "(none)";
+      throw new Error(
+        `Transition '${decision.transition}' does not gate on human-approval ` +
+          `'${decision.gateId}' from stage '${state.stageId}'. ` +
+          `Transitions gating on it: ${names}.`,
+      );
+    }
+    inScope = narrowed;
+  }
+
+  // The gate isn't reachable from here (e.g. approving ahead of time, or an id
+  // only used by a later stage). There is no subject config to apply, so the
+  // decision records unbound — and a subject-bound gate will not accept it,
+  // which is the fail-closed behavior we want.
+  if (inScope.length === 0) return undefined;
+
+  const { spec, ambiguous } = resolveSubjectSpec(inScope);
+  if (ambiguous.length > 0) {
+    throw new Error(
+      `Human-approval '${decision.gateId}' is gated with different subject ` +
+        `configurations on transitions ${ambiguous.join(", ")} from stage ` +
+        `'${state.stageId}', so this decision would be ambiguous. Pass ` +
+        `transition=<name> to bind it to one of them, or fix the definition ` +
+        `to use one subject per approval id.`,
+    );
+  }
+  if (spec === undefined) return undefined;
+
+  const computed = await computeApprovalSubject({
+    gateId: decision.gateId,
+    subject: spec,
+    workItem,
+    state,
+    view,
+    definition: definitionIdentity(context),
+  });
+  if (computed.missing.length > 0) {
+    const names = computed.missing
+      .map((m) => `${m.kind} '${m.name}'`)
+      .join(", ");
+    throw new Error(
+      `Cannot decide '${decision.gateId}': it binds to ${
+        describeSubject(spec)
+      }, but ${names} has not been recorded. ` +
+        `Record the subject first — an approval must name what it approves.`,
+    );
+  }
+  return { ...computed, spec };
 }
 
 export { celName, workItemSlug };

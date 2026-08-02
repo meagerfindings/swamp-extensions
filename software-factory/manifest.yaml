@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@swamp/software-factory"
-version: "2026.06.24.1"
+version: "2026.08.02.1"
 description: |
   A fully generic, model-driven state machine for guiding agents through a
   software development lifecycle. The entire machine — stages, transitions,
@@ -42,7 +42,8 @@ description: |
     products and external facts (every artifact and evidence carries a declared
     schema, validated on record; strict objects by default)
   - `resolve_findings` — resolution notes on kind: findings artifacts
-  - `approve` / `reject` — human gate decisions, cycle-scoped
+  - `approve` / `reject` — human gate decisions, cycle-scoped; gates may bind
+    decisions to exact artifact/evidence versions and canonical payload digests
   - `advance` — move along a gated transition
   - `summary` — full implementation history of a work item as markdown,
     rendered statically from the run data (no LLM); also persisted via the
@@ -53,7 +54,7 @@ description: |
   ## Gates
 
   artifact-exists, artifact-fresh (subject-version + recordedThisCycle),
-  findings-clear, human-approval, evidence-recorded (cycle-scoped, field
+  findings-clear, human-approval (optionally subject-bound), evidence-recorded (cycle-scoped, field
   matching), cooldown, max-cycles (routing), cel (CEL predicates over run
   data), workflow-succeeded (verified against swamp's own workflow run
   records, not driver attestation).

@@ -340,3 +340,230 @@ Deno.test("validateGraph: warnings for missing resultEvidence and dead-end reach
   assert(errors.some((e) => e.includes("unreachable")));
   assert(warnings.some((w) => w.includes("resultEvidence")));
 });
+
+// ---------------------------------------------------------------------------
+// human-approval subject binding
+// ---------------------------------------------------------------------------
+
+/** A definition whose approval gate binds to the given subject config. */
+function withSubject(subject: Record<string, unknown>): FactoryArguments {
+  return FactoryArgumentsSchema.parse({
+    stages: [
+      {
+        id: "work",
+        initial: true,
+        artifacts: [{
+          name: "input",
+          schema: { type: "object", properties: { text: { type: "string" } } },
+        }],
+        evidence: [{
+          name: "proof",
+          schema: { type: "object", properties: { url: { type: "string" } } },
+        }],
+        transitions: [{
+          name: "finish",
+          to: "done",
+          gates: [{
+            type: "human-approval",
+            config: { id: "sign-off", subject },
+          }],
+        }],
+      },
+      { id: "done", terminal: true },
+    ],
+  });
+}
+
+Deno.test("validateGraph: a subject naming declared records is valid", () => {
+  assertEquals(
+    errorsOf(withSubject({ artifacts: ["input"], evidence: ["proof"] })),
+    [],
+  );
+});
+
+Deno.test("validateGraph: a subject cannot reference undeclared records", () => {
+  // An unresolvable name would make the gate permanently unsatisfiable (the
+  // subject can never complete), so it is a definition error, not a surprise
+  // discovered at approve time.
+  assert(
+    errorsOf(withSubject({ artifacts: ["nope"] })).some((e) =>
+      e.includes("subject references undeclared artifact 'nope'")
+    ),
+  );
+  assert(
+    errorsOf(withSubject({ evidence: ["nope"] })).some((e) =>
+      e.includes("subject references undeclared evidence 'nope'")
+    ),
+  );
+});
+
+Deno.test("validateGraph: a subject cannot list the same record twice", () => {
+  assert(
+    errorsOf(withSubject({ artifacts: ["input", "input"] })).some((e) =>
+      e.includes("lists artifact 'input' more than once")
+    ),
+  );
+  assert(
+    errorsOf(withSubject({ evidence: ["proof", "proof"] })).some((e) =>
+      e.includes("lists evidence 'proof' more than once")
+    ),
+  );
+});
+
+Deno.test("validateGraph: one approval id cannot mean two subjects from one stage", () => {
+  // Sibling branches gating on the same id with different subjects: a single
+  // recorded decision cannot bind to both, so the definition must say which.
+  const args = FactoryArgumentsSchema.parse({
+    stages: [
+      {
+        id: "work",
+        initial: true,
+        artifacts: [
+          {
+            name: "input",
+            schema: { type: "object", properties: { t: { type: "string" } } },
+          },
+          {
+            name: "other",
+            schema: { type: "object", properties: { t: { type: "string" } } },
+          },
+        ],
+        transitions: [
+          {
+            name: "finish",
+            to: "done",
+            gates: [{
+              type: "human-approval",
+              config: { id: "sign-off", subject: { artifacts: ["input"] } },
+            }],
+          },
+          {
+            name: "finish-other",
+            to: "done",
+            gates: [{
+              type: "human-approval",
+              config: { id: "sign-off", subject: { artifacts: ["other"] } },
+            }],
+          },
+        ],
+      },
+      { id: "done", terminal: true },
+    ],
+  });
+  assert(
+    errorsOf(args).some((e) =>
+      e.includes("different subject configurations") &&
+      e.includes("finish") && e.includes("finish-other")
+    ),
+  );
+});
+
+Deno.test("validateGraph: bound and unbound uses of one id from a stage also conflict", () => {
+  // "No subject" is its own subject shape: mixing it with a bound use of the
+  // same id would let an unbound decision be recorded for a bound gate.
+  const args = FactoryArgumentsSchema.parse({
+    stages: [
+      {
+        id: "work",
+        initial: true,
+        artifacts: [{
+          name: "input",
+          schema: { type: "object", properties: { t: { type: "string" } } },
+        }],
+        transitions: [
+          {
+            name: "finish",
+            to: "done",
+            gates: [{
+              type: "human-approval",
+              config: { id: "sign-off", subject: { artifacts: ["input"] } },
+            }],
+          },
+          {
+            name: "escape",
+            to: "done",
+            gates: [{
+              type: "human-approval",
+              config: { id: "sign-off" },
+            }],
+          },
+        ],
+      },
+      { id: "done", terminal: true },
+    ],
+  });
+  assert(
+    errorsOf(args).some((e) => e.includes("different subject configurations")),
+  );
+});
+
+Deno.test("validateGraph: the same subject on sibling branches is fine", () => {
+  // The normal shape — one approval gating both the accept and reject edges.
+  const args = FactoryArgumentsSchema.parse({
+    stages: [
+      {
+        id: "work",
+        initial: true,
+        artifacts: [{
+          name: "input",
+          schema: { type: "object", properties: { t: { type: "string" } } },
+        }],
+        transitions: [
+          {
+            name: "finish",
+            to: "done",
+            gates: [{
+              type: "human-approval",
+              config: { id: "sign-off", subject: { artifacts: ["input"] } },
+            }],
+          },
+          {
+            name: "redo",
+            to: "done",
+            gates: [{
+              type: "human-approval",
+              // Same subject, different key order — equality is by value.
+              config: { id: "sign-off", subject: { artifacts: ["input"] } },
+            }],
+          },
+        ],
+      },
+      { id: "done", terminal: true },
+    ],
+  });
+  assertEquals(errorsOf(args), []);
+});
+
+Deno.test("validateGraph: a global approval gate is checked against every stage", () => {
+  // Global transitions are in scope from every non-terminal stage, so a global
+  // gate clashing with a stage-local one is caught at the stage that sees both.
+  const args = FactoryArgumentsSchema.parse({
+    stages: [
+      {
+        id: "work",
+        initial: true,
+        artifacts: [{
+          name: "input",
+          schema: { type: "object", properties: { t: { type: "string" } } },
+        }],
+        transitions: [{
+          name: "finish",
+          to: "done",
+          gates: [{
+            type: "human-approval",
+            config: { id: "sign-off", subject: { artifacts: ["input"] } },
+          }],
+        }],
+      },
+      { id: "done", terminal: true },
+    ],
+    globalTransitions: [{
+      name: "abort",
+      to: "done",
+      gates: [{ type: "human-approval", config: { id: "sign-off" } }],
+    }],
+  });
+  assert(
+    errorsOf(args).some((e) => e.includes("different subject configurations")),
+  );
+});

@@ -125,11 +125,48 @@ export const FindingsClearGateSchema = z.strictObject({
   }),
 });
 
+/**
+ * What a human approval is an approval *of*. Without it, an approval is scoped
+ * only to (gateId, stageId, cycle) — so a selected artifact can be mutated
+ * after the human looked at it and the same approval still satisfies the same
+ * gate. With it, `approve`/`reject` bind an exact digest of the named records
+ * and gate evaluation requires that digest to still match.
+ *
+ * Both flags default to true: the run slot (stage, cycle, era) and the
+ * definition identity (name, version) are part of what was approved unless a
+ * definition deliberately opts out.
+ */
+export const ApprovalSubjectSchema = z.strictObject({
+  artifacts: z.array(NameSchema).optional().describe(
+    "Artifact names whose current recorded version the approval binds to",
+  ),
+  evidence: z.array(NameSchema).optional().describe(
+    "Evidence names whose current recorded version the approval binds to",
+  ),
+  includeRun: z.boolean().optional().describe(
+    "Bind to the run slot — stage, cycle, and run era (default true)",
+  ),
+  includeDefinition: z.boolean().optional().describe(
+    "Bind to the definition name and version (default true)",
+  ),
+}).refine(
+  (subject) =>
+    (subject.artifacts ?? []).length + (subject.evidence ?? []).length > 0,
+  "subject must select at least one artifact or evidence name",
+);
+
+export type ApprovalSubjectSpec = z.infer<typeof ApprovalSubjectSchema>;
+
 export const HumanApprovalGateSchema = z.strictObject({
   type: z.literal("human-approval"),
   config: z.strictObject({
     id: NameSchema,
     minApprovals: z.number().int().positive().optional(),
+    /**
+     * Optional exact binding of the approval to the artifacts/evidence it is
+     * an approval of. Omitted, the gate keeps its original unbound semantics.
+     */
+    subject: ApprovalSubjectSchema.optional(),
   }),
 });
 

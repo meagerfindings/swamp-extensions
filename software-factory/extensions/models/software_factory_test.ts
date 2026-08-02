@@ -1343,6 +1343,523 @@ Deno.test("approval records are work-item- and cycle-scoped envelopes", async ()
 });
 
 // ---------------------------------------------------------------------------
+// approval-subject binding (end to end)
+//
+// A human approves a *thing*, not a slot. These drive the real methods so the
+// digest that `approve` records is the same one gate evaluation recomputes —
+// the property that makes the binding worth anything.
+// ---------------------------------------------------------------------------
+
+/**
+ * The fixture with `plan-approval` bound to a review-stage artifact and the
+ * change-request evidence. Everything else is unchanged, so any behavior
+ * difference in these tests is attributable to the binding alone.
+ */
+function boundDefinition(): Record<string, unknown> {
+  const def = fixtureDefinition();
+  const stages = def.stages as Record<string, unknown>[];
+  // Move `change-request` evidence onto the review stage so one subject can
+  // span an artifact and an evidence record in the same (stage, cycle).
+  const review = stages[1];
+  review.artifacts = [
+    ...(review.artifacts as Record<string, unknown>[]),
+    {
+      name: "approval-input",
+      schema: {
+        type: "object",
+        required: ["summary"],
+        properties: { summary: { type: "string" } },
+      },
+    },
+  ];
+  review.evidence = [
+    {
+      name: "change-request",
+      schema: {
+        type: "object",
+        required: ["url"],
+        properties: { url: { type: "string" }, status: { type: "string" } },
+      },
+    },
+  ];
+  const implementing = stages[2];
+  delete implementing.evidence;
+  (implementing.transitions as Record<string, unknown>[])[0].gates = [];
+
+  const approveTransition =
+    (review.transitions as Record<string, unknown>[])[0];
+  (approveTransition.gates as Record<string, unknown>[])[2] = {
+    type: "human-approval",
+    config: {
+      id: "plan-approval",
+      subject: { artifacts: ["approval-input"], evidence: ["change-request"] },
+    },
+  };
+  return def;
+}
+
+/** Drive a bound-fixture run to the review stage with a complete subject. */
+async function reachBoundReview(harness: Harness, summary = "build the thing") {
+  await startRun(harness);
+  await recordPlan(harness, summary);
+  await advance(harness, "submit");
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "plan-review",
+      payload: { findings: [] },
+    },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    { workItem: WI, name: "approval-input", payload: { summary } },
+    harness.context,
+  );
+  await model.methods.record_evidence.execute(
+    {
+      workItem: WI,
+      name: "change-request",
+      payload: { url: "https://example.test/pr/1" },
+    },
+    harness.context,
+  );
+}
+
+function approvalRecord(harness: Harness): Record<string, unknown> {
+  return latest(harness, "approval-TEST-1-plan-approval");
+}
+
+Deno.test("approve (bound): records the subject digest, manifest, and algorithm", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+
+  const record = approvalRecord(harness);
+  assertEquals(record.subjectStatus, "bound");
+  const subject = record.subject as Record<string, unknown>;
+  assertEquals(subject.algorithm, "sha-256");
+  assertEquals(subject.manifestVersion, "approval-subject-v1");
+  assertEquals(typeof subject.digest, "string");
+  assertEquals((subject.digest as string).length, 64);
+
+  // The manifest is stored, not just the digest: an auditor can see what was
+  // approved and recompute the digest without the engine's help.
+  const manifest = subject.manifest as Record<string, unknown>;
+  assertEquals(manifest.workItem, "TEST-1");
+  assertEquals(manifest.gate, { id: "plan-approval" });
+  assertEquals(manifest.definition, { name: "test-factory", version: 3 });
+  const records = manifest.records as Record<string, unknown>[];
+  assertEquals(records.map((r) => r.name), [
+    "approval-input",
+    "change-request",
+  ]);
+  assertEquals(records.map((r) => r.kind), ["artifact", "evidence"]);
+
+  // The journal carries the binding too — it is the durable audit trail.
+  const journal = latest(harness, "journal-TEST-1");
+  assertEquals(journal.event, "approved");
+  const payload = journal.payload as Record<string, unknown>;
+  assertEquals(payload.subjectStatus, "bound");
+  assertEquals(payload.subjectDigest, subject.digest);
+  assertStringIncludes(journal.summary as string, "subject ");
+});
+
+Deno.test("approve (bound): an unchanged subject advances", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await advance(harness, "approve");
+  assertEquals(latest(harness, "state-TEST-1").stageId, "implementing");
+});
+
+Deno.test("approve (bound): mutating the artifact invalidates the approval in the same stage and cycle", async () => {
+  // The attack this feature exists to stop: approve, then swap the plan for a
+  // different one without leaving the stage. gateId, stage, and cycle are all
+  // untouched, so nothing but the subject digest can catch it.
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+
+  const stateBefore = latest(harness, "state-TEST-1");
+  await model.methods.record_artifact.execute(
+    { workItem: WI, name: "approval-input", payload: { summary: "smuggled" } },
+    harness.context,
+  );
+  const stateAfter = latest(harness, "state-TEST-1");
+  assertEquals(stateAfter.stageId, stateBefore.stageId);
+  assertEquals(stateAfter.cycles, stateBefore.cycles);
+
+  const blocked = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(blocked.message, "human-approval");
+  assertStringIncludes(blocked.message, "stale approval");
+  assertStringIncludes(blocked.message, "artifact 'approval-input' v1 → v2");
+  assertEquals(latest(harness, "state-TEST-1").stageId, "review");
+});
+
+Deno.test("approve (bound): re-recording an identical payload also invalidates it", async () => {
+  // Byte-identical content, new version: the human approved a recording.
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: { summary: "build the thing" },
+    },
+    harness.context,
+  );
+  const blocked = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(blocked.message, "stale approval");
+  assertStringIncludes(blocked.message, "artifact 'approval-input' v1 → v2");
+});
+
+Deno.test("approve (bound): mutating the evidence invalidates the approval", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await model.methods.record_evidence.execute(
+    {
+      workItem: WI,
+      name: "change-request",
+      payload: { url: "https://example.test/pr/999" },
+    },
+    harness.context,
+  );
+  const blocked = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(blocked.message, "stale approval");
+  assertStringIncludes(blocked.message, "evidence 'change-request'");
+});
+
+Deno.test("approve (bound): re-approving the mutated subject unblocks it", async () => {
+  // Invalidation is not a dead end — it demands a *new* human decision about
+  // the new thing, which is the whole point.
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    { workItem: WI, name: "approval-input", payload: { summary: "revised" } },
+    harness.context,
+  );
+  await assertRejects(() => advance(harness, "approve"), Error);
+
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await advance(harness, "approve");
+  assertEquals(latest(harness, "state-TEST-1").stageId, "implementing");
+});
+
+Deno.test("reject (bound): blocks only the rejected subject; rework clears it", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.reject.execute(
+    {
+      workItem: WI,
+      gateId: "plan-approval",
+      actor: "adam",
+      note: "no test plan",
+    },
+    harness.context,
+  );
+  assertEquals(approvalRecord(harness).subjectStatus, "bound");
+
+  const blocked = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(blocked.message, "no test plan");
+  assertStringIncludes(blocked.message, "for this exact subject");
+
+  // Rework the subject: the rejection was about the old plan, so it no longer
+  // blocks — but the gate still needs a fresh approval of the new one.
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: { summary: "now with a test plan" },
+    },
+    harness.context,
+  );
+  const stillNeedsApproval = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(stillNeedsApproval.message, "awaiting human approval");
+  assert(!stillNeedsApproval.message.includes("no test plan"));
+
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await advance(harness, "approve");
+  assertEquals(latest(harness, "state-TEST-1").stageId, "implementing");
+});
+
+Deno.test("approve (bound): refuses to decide before the subject exists", async () => {
+  // An approval must name what it approves. Deciding against a half-recorded
+  // subject would produce a digest that no complete subject can ever match.
+  const harness = buildHarness(boundDefinition());
+  await startRun(harness);
+  await recordPlan(harness);
+  await advance(harness, "submit");
+  const error = await assertRejects(
+    () =>
+      model.methods.approve.execute(
+        { workItem: WI, gateId: "plan-approval", actor: "adam" },
+        harness.context,
+      ),
+    Error,
+  );
+  assertStringIncludes(error.message, "evidence 'change-request'");
+  assertStringIncludes(error.message, "has not been recorded");
+});
+
+Deno.test("bound gates fail closed against legacy unbound approvals", async () => {
+  // A pre-existing approval record with no binding — exactly what a run
+  // started before this feature has on disk. It must not authorize the gate,
+  // and the reason must say what to do about it.
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await harness.context.writeResource(
+    "approval",
+    "approval-TEST-1-plan-approval",
+    {
+      gateId: "plan-approval",
+      workItem: WI,
+      decision: "approved",
+      actor: "legacy-human",
+      stageId: "review",
+      cycle: 1,
+      decidedAt: new Date().toISOString(),
+    },
+  );
+
+  const blocked = await assertRejects(
+    () => advance(harness, "approve"),
+    Error,
+  );
+  assertStringIncludes(blocked.message, "carry no subject binding");
+  assertStringIncludes(blocked.message, "re-approve to bind");
+
+  // Old records are readable, never rewritten: no backfill.
+  const record = approvalRecord(harness);
+  assertEquals(record.actor, "legacy-human");
+  assertEquals(record.subjectStatus, undefined);
+  assertEquals(record.subject, undefined);
+});
+
+Deno.test("unbound gates keep working, for legacy and new approvals alike", async () => {
+  // The compatibility guarantee: a definition without subject config behaves
+  // exactly as before, and its decisions record an explicit `unbound` status.
+  const harness = buildHarness();
+  await startRun(harness);
+  await recordPlan(harness);
+  await advance(harness, "submit");
+  await model.methods.record_artifact.execute(
+    { workItem: WI, name: "plan-review", payload: { findings: [] } },
+    harness.context,
+  );
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  const record = approvalRecord(harness);
+  assertEquals(record.subjectStatus, "unbound");
+  assertEquals(record.subject, undefined);
+
+  await advance(harness, "approve");
+  assertEquals(latest(harness, "state-TEST-1").stageId, "implementing");
+});
+
+Deno.test("cycle overrides are structural and never carry a subject", async () => {
+  const harness = buildHarness(boundDefinition());
+  await startRun(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "cycle-override:review", actor: "adam" },
+    harness.context,
+  );
+  const record = latest(harness, "approval-TEST-1-cycle-override:review");
+  assertEquals(record.subjectStatus, "unbound");
+  assertEquals(record.subject, undefined);
+});
+
+Deno.test("approve: an unknown transition for a gate is rejected with the real list", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  const error = await assertRejects(
+    () =>
+      model.methods.approve.execute(
+        {
+          workItem: WI,
+          gateId: "plan-approval",
+          actor: "adam",
+          transition: "rework",
+        },
+        harness.context,
+      ),
+    Error,
+  );
+  assertStringIncludes(error.message, "does not gate on human-approval");
+  assertStringIncludes(error.message, "approve");
+});
+
+Deno.test("status: exposes the pending subject digest and manifest", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.status.execute({ workItem: WI }, harness.context);
+
+  const status = statusJson(harness);
+  const gates = status.approvalGates as Record<string, unknown>[];
+  const gate = gates.find((g) => g.gateId === "plan-approval");
+  assert(gate !== undefined, "plan-approval not in approvalGates");
+  assertEquals(gate.bound, true);
+  assertEquals(gate.satisfied, false);
+  assertEquals(gate.approvals, 0);
+  assertEquals(gate.transitions, ["approve"]);
+
+  const subject = gate.subject as Record<string, unknown>;
+  assertEquals(subject.algorithm, "sha-256");
+  assertEquals(subject.manifestVersion, "approval-subject-v1");
+  assertEquals(subject.selects, {
+    artifacts: ["approval-input"],
+    evidence: ["change-request"],
+  });
+  assertEquals(subject.missing, []);
+  const digest = subject.digest as string;
+  assertEquals(digest.length, 64);
+
+  // The digest a human sees in status is exactly the one `approve` records —
+  // the property that lets someone review before signing.
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  assertEquals(
+    (approvalRecord(harness).subject as Record<string, unknown>).digest,
+    digest,
+  );
+
+  // And the driver can project it exactly as the docs say.
+  await model.methods.status.execute({ workItem: WI }, harness.context);
+  assertEquals(
+    dataQuerySelect(
+      harness,
+      "status-TEST-1",
+      "attributes.approvalGates[0].subject.digest",
+    ),
+    digest,
+  );
+  const after = statusJson(harness);
+  const afterGate = (after.approvalGates as Record<string, unknown>[])[0];
+  assertEquals(afterGate.satisfied, true);
+  assertEquals(afterGate.approvals, 1);
+});
+
+Deno.test("status: reports stale decisions and an incomplete subject", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    { workItem: WI, name: "approval-input", payload: { summary: "changed" } },
+    harness.context,
+  );
+  await model.methods.status.execute({ workItem: WI }, harness.context);
+
+  const gate = (statusJson(harness).approvalGates as Record<string, unknown>[])
+    .find((g) => g.gateId === "plan-approval")!;
+  assertEquals(gate.satisfied, false);
+  assertEquals(gate.approvals, 0);
+  const stale = gate.staleDecisions as Record<string, unknown>[];
+  assertEquals(stale.length, 1);
+  assertEquals(stale[0].actor, "adam");
+  assertEquals(stale[0].subjectStatus, "bound");
+});
+
+Deno.test("status: an unbound gate is reported as unbound, with no digest", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  await recordPlan(harness);
+  await advance(harness, "submit");
+  await model.methods.status.execute({ workItem: WI }, harness.context);
+
+  const gate = (statusJson(harness).approvalGates as Record<string, unknown>[])
+    .find((g) => g.gateId === "plan-approval")!;
+  assertEquals(gate.bound, false);
+  assertEquals(gate.subject, undefined);
+});
+
+Deno.test("summary: renders bound and legacy-unbound approvals distinguishably", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.reject.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam", note: "not yet" },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    { workItem: WI, name: "approval-input", payload: { summary: "fixed" } },
+    harness.context,
+  );
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  // A legacy journal entry: an approval recorded before binding existed.
+  await harness.context.writeResource("journal", "journal-TEST-1", {
+    event: "approved",
+    workItem: WI,
+    stageId: "review",
+    summary: "old-human approved 'plan-approval'",
+    payload: { gateId: "plan-approval", actor: "old-human" },
+    at: new Date().toISOString(),
+  });
+
+  await model.methods.summary.execute({ workItem: WI }, harness.context);
+  const markdown = harness.logs
+    .map((l) => String(l.props.markdown ?? ""))
+    .join("\n");
+
+  assertStringIncludes(markdown, "Subject: bound — sha-256:");
+  assertStringIncludes(
+    markdown,
+    "Subject: unbound (legacy) — recorded before subject binding existed",
+  );
+  assertStringIncludes(markdown, "Rejection: plan-approval");
+  assertStringIncludes(markdown, "not yet");
+});
+
+// ---------------------------------------------------------------------------
 // checks
 // ---------------------------------------------------------------------------
 

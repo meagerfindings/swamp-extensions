@@ -320,7 +320,7 @@ UX).
 | `artifact-exists` | `artifact` | The artifact has ≥1 version. |
 | `artifact-fresh` | `artifact`, `recordedThisCycle?` | The artifact's recorded subject version equals the subject's current version (generalizes "review must match plan vN"). With `recordedThisCycle: true`, additionally requires the latest version to have been recorded during the current entry into this stage — re-entering the stage mechanically forces re-recording (e.g. re-review after rework), closing the loophole where `resolve_findings` notes alone could clear blockers without fresh review. |
 | `findings-clear` | `artifact`, `blocking: [severities]` | No unresolved finding at a blocking severity in the artifact. |
-| `human-approval` | `id`, `minApprovals?`, `role?` | ≥minApprovals approval records for `id` against the current stage entry cycle (approvals invalidate when the stage is re-entered). |
+| `human-approval` | `id`, `minApprovals?`, `subject?` | ≥minApprovals approval records for `id` against the current stage entry cycle. When `subject` selects artifact/evidence names, only decisions whose `approval-subject-v1` SHA-256 exactly matches the current selected envelopes and canonical payload digests count. Run era and definition identity are included by default. |
 | `evidence-recorded` | `name`, `requireField?` | Evidence `name` exists for the current stage cycle; optional field-value match (e.g. `{status: succeeded}`). |
 | `cooldown` | `afterEvidence` \| `afterArtifact`, `seconds` | Enough wall-clock time has elapsed since the referenced record (generalizes the PR/CI cooldown). |
 | `max-cycles` | `stage`, `limit`, `invert?` | Routing only — e.g. with `invert`, an `escalate` transition becomes live after N cycles. The safety net itself is not a gate: every stage has an engine-enforced `maxCycles` (default 5, see cycle limits below) regardless of what gates a definition declares. |
@@ -393,7 +393,7 @@ makes an LLM call.
   instances `evidence-<workItem>-<name>`; payload validated against the
   evidence's declared schema (or, for a stage's `resultEvidence`, the built-in
   outcome schema). Opaque to gates, but not unvalidated.
-- `approval` — `{gateId, workItem, decision: approved|rejected, actor, note, stageId, cycle}`;
+- `approval` — `{gateId, workItem, decision: approved|rejected, actor, note, stageId, cycle, subjectStatus?, subject?}`; subject-bound decisions persist the canonical manifest, algorithm, and digest while legacy records remain readable;
   instances `approval-<workItem>-<gateId>`.
 - `validation` — `{target, targetKind, workItem, stageId, cycle, attempt, cleared, rejected?, errors, recordedAt}`;
   instances `validation-<workItem>-<target>`. A recorded payload-validation
@@ -428,7 +428,9 @@ a reset run really does start fresh, with no stale-artifact leakage.
 - `resolve_findings {artifact, resolutions: [{findingId, note}]}` — for
   `kind: findings` artifacts only.
 - `approve {gateId, actor, note?}` / `reject {gateId, actor, note}` — human
-  gate decisions. The skill must never call `approve` without explicit human
+  gate decisions. Subject-bound gates compute their manifest and digest from
+  trusted current run data and refuse missing selections; callers never supply
+  a digest. The skill must never call `approve` without explicit human
   instruction.
 - `advance {transition}` — move along a named transition. Gates are
   evaluated in the `gates-satisfied` pre-flight check and re-validated in the

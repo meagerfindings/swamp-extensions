@@ -76,7 +76,10 @@ next. The shipped `software-factory` skill teaches Claude the drive loop;
   `artifact-fresh`, `findings-clear`, `human-approval`, `evidence-recorded`,
   `cooldown`, `max-cycles`, `cel` (CEL predicates over run data), and
   `workflow-succeeded` (verified against swamp's own workflow run records,
-  not driver attestation).
+  not driver attestation). A `human-approval` gate may declare a `subject`
+  selecting artifact and evidence names. Decisions then bind to the exact
+  current record versions and canonical payload digests; re-recording any
+  selected item invalidates the decision, even in the same stage cycle.
 - **Cycles** — re-entering a stage increments its cycle; approvals and
   evidence are cycle-scoped, so rework automatically invalidates stale
   sign-offs and stale test runs. Every stage has `maxCycles` (default 5);
@@ -96,7 +99,7 @@ next. The shipped `software-factory` skill teaches Claude the drive loop;
 | `record_artifact` | Record a declared artifact; payload validated against its schema. |
 | `record_evidence` | Record a declared external fact; payload validated against its schema (or the built-in outcome schema for `resultEvidence`). |
 | `resolve_findings` | Resolution notes on `kind: findings` artifacts (not a fresh recording). |
-| `approve` / `reject` | Human gate decisions, cycle-scoped. Also grants `cycle-override:<stage>`. |
+| `approve` / `reject` | Human gate decisions, cycle-scoped. Subject-bound gates record an `approval-subject-v1` manifest and SHA-256 digest computed from trusted run data. Also grants `cycle-override:<stage>`. |
 | `advance` | Move along a named transition. Gates run in pre-flight checks and re-validate in the method body. |
 | `summary` | The full implementation history of a work item — every stage visit, artifact version, finding, approval, and transition — rendered as markdown, statically from the run data (read-only). |
 | `validate` | Definition lint (read-only). |
@@ -125,6 +128,28 @@ Records store the envelope as their content, so `attributes.payload.<field>`
 reaches the declared schema and `attributes.stageId` / `.cycle` /
 `.subjectVersion` reach provenance. The skill's `references/driving.md`
 ("Querying run data") has the full recipe set.
+
+### Binding approvals to exact subjects
+
+Approval binding is optional, so existing definitions retain their original
+cycle-scoped behavior. To make a human decision attest to exact recorded work,
+select the records in the gate:
+
+```yaml
+- type: human-approval
+  config:
+    id: plan-approval
+    subject:
+      artifacts: [plan, plan-review]
+      evidence: [change-request]
+      # includeRun and includeDefinition default to true
+```
+
+`status.approvalGates` exposes whether each gate is bound, its current digest
+and manifest, missing selected records, and stale decisions. `approve` and
+`reject` refuse an incomplete subject and compute the digest themselves. Bound
+gates fail closed against legacy unbound records; unbound gates continue to
+accept legacy decisions. Rejections block only the exact matching digest.
 
 ## The work-item summary report
 

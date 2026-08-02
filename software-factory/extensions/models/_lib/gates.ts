@@ -21,8 +21,15 @@ import type {
 } from "./definition_schema.ts";
 import { celName, findArtifactSpec } from "./definition_schema.ts";
 import type { FindingsPayload } from "./artifact_schema.ts";
-import type { DataRepositoryLike, RunState, RunView } from "./run_data.ts";
+import type {
+  ApprovalRecord,
+  DataRepositoryLike,
+  RunState,
+  RunView,
+} from "./run_data.ts";
 import { currentCycle, entriesInto } from "./run_data.ts";
+import type { SubjectRecordIdentity } from "./approval_subject.ts";
+import { computeApprovalSubject, describeSubject } from "./approval_subject.ts";
 
 // ---------------------------------------------------------------------------
 // Gate evaluation. Gates are veto: every gate on a transition must pass for
@@ -52,6 +59,14 @@ export interface GateContext {
    * gates.
    */
   selfName?: string;
+  /**
+   * Definition identity, folded into subject-bound approval digests (unless a
+   * gate sets `includeDefinition: false`) so a mid-run definition edit
+   * invalidates decisions taken under the previous rules. Absent in harnesses
+   * with no definition; the digest then simply omits the field, consistently
+   * on both the recording and the checking side.
+   */
+  definition?: { name: string; version: number };
   createCelEnvironment?: () => CelEnvironmentLike;
   queryData?: (
     predicate: string,
@@ -94,7 +109,7 @@ export function evaluateGate(
     case "findings-clear":
       return Promise.resolve(findingsClear(gate, ctx));
     case "human-approval":
-      return Promise.resolve(humanApproval(gate, ctx));
+      return humanApproval(gate, ctx);
     case "evidence-recorded":
       return Promise.resolve(evidenceRecorded(gate, ctx));
     case "cooldown":
@@ -208,16 +223,124 @@ function findingsClear(
   return pass(gate);
 }
 
-function humanApproval(
+async function humanApproval(
   gate: GateOf<"human-approval">,
   ctx: GateContext,
-): GateResult {
+): Promise<GateResult> {
   const id = gate.config.id;
   const min = gate.config.minApprovals ?? 1;
   const cycle = currentCycle(ctx.state);
   const records = (ctx.view.approvals.get(id) ?? []).filter(
     (r) => r.stageId === ctx.state.stageId && r.cycle === cycle,
   );
+
+  const subjectSpec = gate.config.subject;
+  if (subjectSpec === undefined) {
+    // Unbound gate: original semantics, unchanged. Bound decisions recorded
+    // against it (if a definition dropped its subject config mid-run) still
+    // count — the human said yes to at least as much as this gate asks.
+    return unboundApproval(gate, id, min, records, cycle, ctx);
+  }
+
+  // Subject-bound gate. Recompute the current subject from recorded data and
+  // require an exact digest match. Fail closed: anything we cannot verify —
+  // an incomplete subject, an unbound decision, a stale digest — blocks.
+  const current = await computeApprovalSubject({
+    gateId: id,
+    subject: subjectSpec,
+    workItem: ctx.workItem,
+    state: ctx.state,
+    view: ctx.view,
+    definition: ctx.definition,
+  });
+
+  if (current.missing.length > 0) {
+    const names = current.missing
+      .map((m) => `${m.kind} '${m.name}'`)
+      .join(", ");
+    return fail(
+      gate,
+      `human approval '${id}' binds to ${
+        describeSubject(subjectSpec)
+      }, but ${names} has not been recorded — record the subject before seeking approval`,
+    );
+  }
+
+  // A rejection blocks only the subject it was a rejection of. Reworking the
+  // subject (a new plan version, fresh evidence) produces a different digest,
+  // which clears the block without needing the rejection to be withdrawn —
+  // and leaves the old rejection standing as audit of that exact artifact.
+  const matching = records.filter(
+    (r) => r.subjectStatus === "bound" && r.subject?.digest === current.digest,
+  );
+  const latestMatching = matching[matching.length - 1];
+  if (latestMatching !== undefined && latestMatching.decision === "rejected") {
+    return fail(
+      gate,
+      `'${id}' was rejected by ${latestMatching.actor}${
+        latestMatching.note !== undefined ? `: ${latestMatching.note}` : ""
+      } for this exact subject (${
+        shortDigest(current.digest)
+      }) — change the subject (re-record ${
+        describeSubject(subjectSpec)
+      }) and seek approval again`,
+    );
+  }
+
+  const approved = matching.filter((r) => r.decision === "approved").length;
+  if (approved >= min) return pass(gate);
+
+  // Nothing binding is in force. Say precisely why, because the difference
+  // between "nobody approved" and "someone approved something else" is the
+  // whole point of this gate.
+  const stale = records.filter(
+    (r) =>
+      r.decision === "approved" && r.subjectStatus === "bound" &&
+      r.subject?.digest !== current.digest,
+  );
+  const unbound = records.filter(
+    (r) => r.decision === "approved" && r.subjectStatus !== "bound",
+  );
+  const reasons: string[] = [
+    `awaiting human approval '${id}' (${approved}/${min}) bound to ${
+      describeSubject(subjectSpec)
+    } for stage '${ctx.state.stageId}' cycle ${cycle} — current subject ${
+      shortDigest(current.digest)
+    }; a human must run approve with gateId=${id}`,
+  ];
+  if (stale.length > 0) {
+    const detail = stale
+      .map((r) =>
+        `${r.actor} approved ${shortDigest(r.subject?.digest ?? "?")}`
+      )
+      .join("; ")
+      .concat(
+        ` — the subject changed since (${
+          explainDrift(stale[stale.length - 1], current)
+        })`,
+      );
+    reasons.push(
+      `${stale.length} stale approval(s) do not match the current subject: ${detail}`,
+    );
+  }
+  if (unbound.length > 0) {
+    reasons.push(
+      `${unbound.length} approval(s) for '${id}' carry no subject binding (recorded by ${
+        unbound.map((r) => r.actor).join(", ")
+      }) — they predate this gate's subject config and cannot authorize it; re-approve to bind`,
+    );
+  }
+  return fail(gate, ...reasons);
+}
+
+function unboundApproval(
+  gate: GateOf<"human-approval">,
+  id: string,
+  min: number,
+  records: ApprovalRecord[],
+  cycle: number,
+  ctx: GateContext,
+): GateResult {
   const latest = records[records.length - 1];
   if (latest !== undefined && latest.decision === "rejected") {
     return fail(
@@ -235,6 +358,51 @@ function humanApproval(
     );
   }
   return pass(gate);
+}
+
+/** First 12 hex chars — enough to identify a subject in an error message. */
+export function shortDigest(digest: string): string {
+  return digest.slice(0, 12);
+}
+
+/**
+ * Which selected record moved between an approved subject and the current one.
+ * Turns "digest mismatch" into "the plan was re-recorded", which is what the
+ * driver and the human actually need to act on.
+ */
+function explainDrift(
+  approval: ApprovalRecord,
+  current: { manifest: { records: SubjectRecordIdentity[] } },
+): string {
+  const before = approval.subject?.manifest as
+    | { records?: SubjectRecordIdentity[] }
+    | undefined;
+  const previous = new Map(
+    (before?.records ?? []).map((r) => [`${r.kind}:${r.name}`, r]),
+  );
+  const changed: string[] = [];
+  for (const record of current.manifest.records) {
+    const key = `${record.kind}:${record.name}`;
+    const old = previous.get(key);
+    if (old === undefined) {
+      changed.push(`${record.kind} '${record.name}' was not in the approval`);
+      continue;
+    }
+    if (old.version !== record.version) {
+      changed.push(
+        `${record.kind} '${record.name}' v${old.version} → v${record.version}`,
+      );
+    } else if (old.payloadDigest !== record.payloadDigest) {
+      changed.push(`${record.kind} '${record.name}' content changed`);
+    } else if (old.recordedAt !== record.recordedAt) {
+      changed.push(`${record.kind} '${record.name}' was re-recorded`);
+    }
+    previous.delete(key);
+  }
+  for (const [, record] of previous) {
+    changed.push(`${record.kind} '${record.name}' is no longer recorded`);
+  }
+  return changed.join("; ") || "run or definition identity changed";
 }
 
 function evidenceRecorded(

@@ -31,6 +31,7 @@ import {
   evaluateGate,
   evaluateTransitionGates,
 } from "./gates.ts";
+import { computeApprovalSubject } from "./approval_subject.ts";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -112,6 +113,7 @@ function makeContext(opts?: {
   queryData?: GateContext["queryData"];
   dataRepository?: GateContext["dataRepository"];
   selfName?: string;
+  definition?: GateContext["definition"];
 }): GateContext {
   const view: RunView = {
     state: null,
@@ -128,6 +130,7 @@ function makeContext(opts?: {
     workItemSlug: "TEST-1",
     now: NOW,
     selfName: opts?.selfName,
+    definition: opts?.definition,
     createCelEnvironment: () =>
       new Environment({ unlistedVariablesAreDyn: true }),
     queryData: opts?.queryData,
@@ -390,6 +393,431 @@ Deno.test("human-approval: minApprovals counts distinct records", async () => {
     }),
   );
   assert(two.pass);
+});
+
+// ---------------------------------------------------------------------------
+// human-approval with subject binding
+// ---------------------------------------------------------------------------
+
+const BOUND_GATE: GateSpec = {
+  type: "human-approval",
+  config: {
+    id: "ship-approval",
+    subject: { artifacts: ["plan"], evidence: ["test-run"] },
+  },
+};
+
+const SUBJECT_VIEW = {
+  artifacts: [["plan", artifactView({ name: "plan" })]] as [
+    string,
+    { latest: ArtifactEnvelope; version: number },
+  ][],
+  evidence: [["test-run", evidenceView({ name: "test-run" })]] as [
+    string,
+    { latest: EvidenceEnvelope; version: number },
+  ][],
+};
+
+const SUBJECT_DEFINITION = { name: "test-factory", version: 3 };
+
+/** The digest a decision taken against `opts` would carry. */
+async function currentDigest(opts?: {
+  state?: Partial<RunState>;
+  artifacts?: [string, { latest: ArtifactEnvelope; version: number }][];
+  evidence?: [string, { latest: EvidenceEnvelope; version: number }][];
+}): Promise<string> {
+  const ctx = makeContext({
+    state: opts?.state,
+    artifacts: opts?.artifacts ?? SUBJECT_VIEW.artifacts,
+    evidence: opts?.evidence ?? SUBJECT_VIEW.evidence,
+    definition: SUBJECT_DEFINITION,
+  });
+  const subject = await computeApprovalSubject({
+    gateId: "ship-approval",
+    subject: { artifacts: ["plan"], evidence: ["test-run"] },
+    workItem: ctx.workItem,
+    state: ctx.state,
+    view: ctx.view,
+    definition: SUBJECT_DEFINITION,
+  });
+  return subject.digest;
+}
+
+/** A subject-bound decision carrying `digest`. */
+function boundApproval(
+  digest: string,
+  partial: Partial<ApprovalRecord> & { decision: "approved" | "rejected" },
+): ApprovalRecord {
+  return approval({
+    ...partial,
+    subjectStatus: "bound",
+    subject: {
+      digest,
+      algorithm: "sha-256",
+      manifestVersion: "approval-subject-v1",
+      manifest: { manifestVersion: "approval-subject-v1", records: [] },
+    },
+  });
+}
+
+Deno.test("human-approval (bound): an approval of the current subject passes", async () => {
+  const digest = await currentDigest();
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, { decision: "approved" })],
+      ]],
+    }),
+  );
+  assert(result.pass, result.reasons.join("; "));
+});
+
+Deno.test("human-approval (bound): mutating the artifact invalidates the approval", async () => {
+  // Approve the plan as it stands, then re-record it with different content in
+  // the same stage and cycle. gateId/stage/cycle are all unchanged — only the
+  // subject moved, and that alone must block.
+  const digest = await currentDigest();
+  const mutated: [string, { latest: ArtifactEnvelope; version: number }][] = [[
+    "plan",
+    artifactView(
+      { name: "plan", payload: { summary: "something else" } },
+      2,
+    ),
+  ]];
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: mutated,
+      evidence: SUBJECT_VIEW.evidence,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, { decision: "approved" })],
+      ]],
+    }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons[0], "awaiting human approval");
+  assertStringIncludes(result.reasons[1], "stale approval");
+});
+
+Deno.test("human-approval (bound): re-recording identical bytes invalidates the approval", async () => {
+  // Same payload, new version and recordedAt — a fresh recording of the same
+  // value is still a different thing to have approved.
+  const digest = await currentDigest();
+  const rerecorded: [string, { latest: ArtifactEnvelope; version: number }][] =
+    [
+      [
+        "plan",
+        artifactView(
+          { name: "plan", recordedAt: "2026-06-11T11:55:00.000Z" },
+          2,
+        ),
+      ],
+    ];
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: rerecorded,
+      evidence: SUBJECT_VIEW.evidence,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, { decision: "approved" })],
+      ]],
+    }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons.join(" "), "stale approval");
+});
+
+Deno.test("human-approval (bound): mutating the evidence invalidates the approval", async () => {
+  const digest = await currentDigest();
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: SUBJECT_VIEW.artifacts,
+      evidence: [[
+        "test-run",
+        evidenceView(
+          { name: "test-run", payload: { status: "failed" } },
+          2,
+        ),
+      ]],
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, { decision: "approved" })],
+      ]],
+    }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons.join(" "), "stale approval");
+});
+
+Deno.test("human-approval (bound): a legacy unbound approval fails closed", async () => {
+  // The fail-closed case that motivates the whole feature: an approval with no
+  // binding cannot authorize a bound gate, no matter how well it matches the
+  // (gate, stage, cycle) slot.
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [["ship-approval", [approval({ decision: "approved" })]]],
+    }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons.join(" "), "carry no subject binding");
+  assertStringIncludes(result.reasons.join(" "), "re-approve to bind");
+});
+
+Deno.test("human-approval (bound): blocks until every selected record exists", async () => {
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: SUBJECT_VIEW.artifacts,
+      definition: SUBJECT_DEFINITION,
+    }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons[0], "evidence 'test-run'");
+  assertStringIncludes(result.reasons[0], "has not been recorded");
+});
+
+Deno.test("human-approval (bound): a rejection blocks only its own subject", async () => {
+  const digest = await currentDigest();
+  const rejected = await run(
+    BOUND_GATE,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, {
+          decision: "rejected",
+          note: "needs more tests",
+        })],
+      ]],
+    }),
+  );
+  assert(!rejected.pass);
+  assertStringIncludes(rejected.reasons[0], "needs more tests");
+  assertStringIncludes(rejected.reasons[0], "for this exact subject");
+
+  // Rework the subject: the same rejection no longer speaks to it, so the gate
+  // returns to plain "awaiting approval" rather than staying blocked.
+  const reworked: [string, { latest: ArtifactEnvelope; version: number }][] = [[
+    "plan",
+    artifactView({ name: "plan", payload: { summary: "now with tests" } }, 2),
+  ]];
+  const afterRework = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: reworked,
+      evidence: SUBJECT_VIEW.evidence,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, {
+          decision: "rejected",
+          note: "needs more tests",
+        })],
+      ]],
+    }),
+  );
+  assert(!afterRework.pass);
+  assertStringIncludes(afterRework.reasons[0], "awaiting human approval");
+  // Not blocked *by the rejection* any more — that is the digest semantics.
+  assert(!afterRework.reasons.some((r) => r.includes("needs more tests")));
+
+  // And an approval of the reworked subject passes.
+  const reworkedDigest = await currentDigest({ artifacts: reworked });
+  const approvedAfterRework = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: reworked,
+      evidence: SUBJECT_VIEW.evidence,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [
+          boundApproval(digest, { decision: "rejected", note: "needs tests" }),
+          boundApproval(reworkedDigest, { decision: "approved" }),
+        ],
+      ]],
+    }),
+  );
+  assert(approvedAfterRework.pass, approvedAfterRework.reasons.join("; "));
+});
+
+Deno.test("human-approval (bound): a rejection of an older subject does not block the new one", async () => {
+  // Ordering matters: the rejection is the *latest* record, but it is about a
+  // subject that no longer exists. Latest-wins would wrongly block here.
+  const oldDigest = await currentDigest();
+  const reworked: [string, { latest: ArtifactEnvelope; version: number }][] = [[
+    "plan",
+    artifactView({ name: "plan", payload: { summary: "v2" } }, 2),
+  ]];
+  const newDigest = await currentDigest({ artifacts: reworked });
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: reworked,
+      evidence: SUBJECT_VIEW.evidence,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [
+          boundApproval(newDigest, { decision: "approved" }),
+          boundApproval(oldDigest, { decision: "rejected", note: "old" }),
+        ],
+      ]],
+    }),
+  );
+  assert(result.pass, result.reasons.join("; "));
+});
+
+Deno.test("human-approval (bound): minApprovals counts only current-subject approvals", async () => {
+  const digest = await currentDigest();
+  const gate: GateSpec = {
+    type: "human-approval",
+    config: {
+      id: "ship-approval",
+      minApprovals: 2,
+      subject: { artifacts: ["plan"], evidence: ["test-run"] },
+    },
+  };
+  const oneBoundOneStale = await run(
+    gate,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [
+          boundApproval(digest, { decision: "approved" }),
+          boundApproval("0".repeat(64), {
+            decision: "approved",
+            actor: "sam",
+          }),
+        ],
+      ]],
+    }),
+  );
+  assert(!oneBoundOneStale.pass);
+  assertStringIncludes(oneBoundOneStale.reasons[0], "(1/2)");
+
+  const bothBound = await run(
+    gate,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [
+          boundApproval(digest, { decision: "approved" }),
+          boundApproval(digest, { decision: "approved", actor: "sam" }),
+        ],
+      ]],
+    }),
+  );
+  assert(bothBound.pass, bothBound.reasons.join("; "));
+});
+
+Deno.test("human-approval (bound): approvals stay cycle-scoped", async () => {
+  // Subject binding adds to cycle scoping, it does not replace it. An approval
+  // recorded in cycle 1 is not in the cycle-2 record set at all.
+  const digest = await currentDigest({ state: { cycles: { review: 2 } } });
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      ...SUBJECT_VIEW,
+      state: { cycles: { review: 2 } },
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, { decision: "approved", cycle: 1 })],
+      ]],
+    }),
+  );
+  assert(!result.pass);
+});
+
+Deno.test("human-approval: an unbound gate keeps its original semantics", async () => {
+  // A bound decision satisfies an unbound gate — the human approved at least
+  // as much as the gate asks. This keeps definitions that drop a subject
+  // config mid-run from stranding decisions already taken.
+  const digest = await currentDigest();
+  const gate: GateSpec = {
+    type: "human-approval",
+    config: { id: "ship-approval" },
+  };
+  const result = await run(
+    gate,
+    makeContext({
+      ...SUBJECT_VIEW,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [boundApproval(digest, { decision: "approved" })],
+      ]],
+    }),
+  );
+  assert(result.pass, result.reasons.join("; "));
+});
+
+Deno.test("human-approval (bound): the failure reason names what drifted", async () => {
+  const digest = await currentDigest();
+  const result = await run(
+    BOUND_GATE,
+    makeContext({
+      artifacts: [[
+        "plan",
+        artifactView({ name: "plan", payload: { summary: "v2" } }, 2),
+      ]],
+      evidence: SUBJECT_VIEW.evidence,
+      definition: SUBJECT_DEFINITION,
+      approvals: [[
+        "ship-approval",
+        [
+          approval({
+            decision: "approved",
+            subjectStatus: "bound",
+            subject: {
+              digest,
+              algorithm: "sha-256",
+              manifestVersion: "approval-subject-v1",
+              // A real manifest, so the drift explanation has something to
+              // compare against — this is the auditor-facing payoff of
+              // storing the manifest and not only the digest.
+              manifest: {
+                manifestVersion: "approval-subject-v1",
+                records: [
+                  {
+                    kind: "artifact",
+                    name: "plan",
+                    version: 1,
+                    stageId: "review",
+                    cycle: 1,
+                    recordedAt: "2026-06-11T11:30:00.000Z",
+                    payloadDigest: "irrelevant",
+                  },
+                ],
+              },
+            },
+          }),
+        ],
+      ]],
+    }),
+  );
+  assert(!result.pass);
+  const joined = result.reasons.join(" ");
+  assertStringIncludes(joined, "artifact 'plan' v1 → v2");
 });
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,13 @@ import {
   transitionsFrom,
 } from "./definition_schema.ts";
 import { compileArtifactSchema } from "./artifact_schema.ts";
+import { canonicalJson } from "./approval_subject.ts";
+
+/** Key-order-independent identity of a gate's subject config ("no subject"
+ * being its own distinct shape). */
+function canonicalSubjectKey(subject: unknown): string {
+  return canonicalJson(subject ?? null);
+}
 
 // ---------------------------------------------------------------------------
 // Graph validation: the structural rules a factory definition must satisfy
@@ -239,6 +246,43 @@ export function validateGraph(args: FactoryArguments): GraphValidation {
             `${where}: human-approval id '${gate.config.id}' uses the reserved '${CYCLE_OVERRIDE_PREFIX}' prefix`,
           );
         }
+        // Subject bindings name real records: an unresolvable name would make
+        // the gate permanently unsatisfiable (the subject can never complete),
+        // so it is a definition error, not a runtime surprise.
+        const subject = gate.config.subject;
+        if (subject !== undefined) {
+          for (const name of subject.artifacts ?? []) {
+            if (!artifactNames.has(name)) {
+              errors.push(
+                `${where}: human-approval subject references undeclared artifact '${name}'`,
+              );
+            }
+          }
+          for (const name of subject.evidence ?? []) {
+            if (!evidenceNames.has(name)) {
+              errors.push(
+                `${where}: human-approval subject references undeclared evidence '${name}'`,
+              );
+            }
+          }
+          const seen = new Set<string>();
+          for (const name of subject.artifacts ?? []) {
+            if (seen.has(`artifact:${name}`)) {
+              errors.push(
+                `${where}: human-approval subject lists artifact '${name}' more than once`,
+              );
+            }
+            seen.add(`artifact:${name}`);
+          }
+          for (const name of subject.evidence ?? []) {
+            if (seen.has(`evidence:${name}`)) {
+              errors.push(
+                `${where}: human-approval subject lists evidence '${name}' more than once`,
+              );
+            }
+            seen.add(`evidence:${name}`);
+          }
+        }
         break;
       }
       case "evidence-recorded": {
@@ -308,6 +352,37 @@ export function validateGraph(args: FactoryArguments): GraphValidation {
     }
   }
   validateTransitions(args.globalTransitions ?? [], "globalTransitions");
+
+  // Approval-subject coherence: from any one stage, a given human-approval id
+  // must mean one subject. If two reachable transitions gate on the same id
+  // with different subject configs, a single recorded decision cannot bind to
+  // both, so `approve` would have to guess. Definitions say what they mean:
+  // either use one subject per id, or give the branches distinct ids.
+  for (const stage of args.stages) {
+    if (stage.terminal === true) continue;
+    const subjectsById = new Map<string, Map<string, string[]>>();
+    for (const transition of transitionsFrom(args, stage)) {
+      for (const gate of transition.gates ?? []) {
+        if (gate.type !== "human-approval") continue;
+        const byShape = subjectsById.get(gate.config.id) ??
+          new Map<string, string[]>();
+        const shape = canonicalSubjectKey(gate.config.subject);
+        byShape.set(shape, [...(byShape.get(shape) ?? []), transition.name]);
+        subjectsById.set(gate.config.id, byShape);
+      }
+    }
+    for (const [gateId, byShape] of subjectsById) {
+      if (byShape.size > 1) {
+        const branches = [...byShape.values()].flat().join(", ");
+        errors.push(
+          `stage '${stage.id}': human-approval '${gateId}' is gated with ` +
+            `different subject configurations on transitions ${branches} — ` +
+            `one recorded decision cannot bind to both. Use one subject per ` +
+            `approval id, or give the branches distinct ids.`,
+        );
+      }
+    }
+  }
 
   // Reachability: every stage reachable from initial; a terminal stage
   // reachable from every stage (warning).

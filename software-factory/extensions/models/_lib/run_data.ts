@@ -100,6 +100,33 @@ export const ValidationEnvelopeSchema = z.object({
 
 export type ValidationEnvelope = z.infer<typeof ValidationEnvelopeSchema>;
 
+/**
+ * What a decision was a decision *of*, when the gate declares a subject
+ * binding. Every field is optional so records written before subject binding
+ * existed stay readable exactly as they are — they are `unbound` decisions,
+ * and gate evaluation treats them as such (see gates.humanApproval). Old
+ * approvals are never backfilled: a digest invented after the fact would
+ * assert a human reviewed something they never saw.
+ *
+ * `manifest` is stored verbatim rather than only the digest, so an auditor can
+ * see *what* was approved without recomputing it, and so a mismatch can be
+ * explained field by field instead of as two opaque hashes.
+ */
+export const ApprovalSubjectBindingSchema = z.object({
+  /** Digest of the canonical manifest below (hex). */
+  digest: z.string(),
+  /** Digest algorithm, recorded so the format can evolve readably. */
+  algorithm: z.string(),
+  /** Manifest format version (`approval-subject-v1`). */
+  manifestVersion: z.string(),
+  /** The manifest the digest was computed over. */
+  manifest: z.record(z.string(), z.unknown()),
+});
+
+export type ApprovalSubjectBinding = z.infer<
+  typeof ApprovalSubjectBindingSchema
+>;
+
 export const ApprovalRecordSchema = z.object({
   gateId: z.string(),
   workItem: z.string(),
@@ -109,6 +136,14 @@ export const ApprovalRecordSchema = z.object({
   stageId: z.string(),
   cycle: z.number().int().positive(),
   decidedAt: z.string(),
+  /**
+   * Whether this decision is bound to a computed subject. `unbound` is the
+   * legacy shape and the shape of any decision on a gate that declares no
+   * subject; it is written explicitly on new records so a reader never has to
+   * infer intent from a missing field.
+   */
+  subjectStatus: z.enum(["bound", "unbound"]).optional(),
+  subject: ApprovalSubjectBindingSchema.optional(),
 });
 
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;

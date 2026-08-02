@@ -372,6 +372,15 @@ export interface TimelineEvent {
     decision: "approved" | "rejected";
     actor: string;
     note?: string;
+    /**
+     * Whether the decision was bound to a computed subject digest. Absent on
+     * decisions journaled before subject binding existed — rendered as
+     * "unbound (legacy)" rather than silently as if it were bound, because the
+     * difference is exactly what an auditor is reading the report for.
+     */
+    subjectStatus?: "bound" | "unbound";
+    subjectDigest?: string;
+    subjectAlgorithm?: string;
   };
 }
 
@@ -427,6 +436,43 @@ function str(value: unknown): string | undefined {
 
 function num(value: unknown): number | undefined {
   return typeof value === "number" ? value : undefined;
+}
+
+/**
+ * One-line description of what an approval bound to, for the report. Three
+ * distinguishable states — bound to a digest, deliberately unbound, and
+ * recorded before binding existed — because collapsing the last two would
+ * misreport a legacy sign-off as a considered choice not to bind.
+ */
+export function describeApprovalBinding(approval: {
+  subjectStatus?: "bound" | "unbound";
+  subjectDigest?: string;
+  subjectAlgorithm?: string;
+}): string {
+  if (
+    approval.subjectStatus === "bound" && approval.subjectDigest !== undefined
+  ) {
+    const algorithm = approval.subjectAlgorithm ?? "sha-256";
+    return `bound — ${algorithm}:${approval.subjectDigest.slice(0, 12)}`;
+  }
+  if (approval.subjectStatus === "unbound") {
+    return "unbound — the gate declares no subject binding";
+  }
+  return "unbound (legacy) — recorded before subject binding existed";
+}
+
+/**
+ * Binding status of a journaled approval. Journal entries written before
+ * subject binding existed carry neither field, and are reported as undefined
+ * (rendered "legacy") rather than defaulted to "unbound" — "we don't know how
+ * this was recorded" and "we know it was recorded without a binding" are
+ * different claims, and an audit report should not conflate them.
+ */
+function subjectStatusOf(
+  payload: Record<string, unknown>,
+): "bound" | "unbound" | undefined {
+  const status = str(payload.subjectStatus);
+  return status === "bound" || status === "unbound" ? status : undefined;
 }
 
 interface FindingShape {
@@ -647,6 +693,9 @@ export function buildTimeline(
             decision: entry.event,
             actor: str(payload.actor) ?? "(unknown)",
             note: str(payload.note),
+            subjectStatus: subjectStatusOf(payload),
+            subjectDigest: str(payload.subjectDigest),
+            subjectAlgorithm: str(payload.subjectAlgorithm),
           },
         });
         break;
@@ -965,9 +1014,13 @@ function renderEvent(event: TimelineEvent): string {
       const label = a.decision === "approved" ? "Approval" : "Rejection";
       const heading =
         `### ${icon} ${label}: ${a.gateId} — **${a.decision}** by ${a.actor}`;
-      return a.note !== undefined && a.note.length > 0
-        ? `${heading}\n\n“${a.note}”`
-        : heading;
+      // What the decision was a decision *of*. An audit reader needs to tell a
+      // subject-bound sign-off from one that only filled a slot, so say which
+      // it was on every rendered decision rather than only the bound ones.
+      const parts = [heading];
+      parts.push(`Subject: ${describeApprovalBinding(a)}`);
+      if (a.note !== undefined && a.note.length > 0) parts.push(`“${a.note}”`);
+      return parts.join("\n\n");
     }
 
     case "note":
