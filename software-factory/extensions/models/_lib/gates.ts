@@ -579,6 +579,13 @@ function celGate(
 // ---------------------------------------------------------------------------
 // workflow-succeeded: verify against the platform's own workflow run
 // records (report-swamp-workflow-summary-json), not driver attestation.
+//
+// Every run of the named workflow is considered, newest first. The gate
+// passes when ANY run qualifies: it succeeded, it did not predate the
+// current stage entry, and it wrote every required step output into this
+// work item's run data. Judging only one "latest" record let an unrelated
+// failed sibling run (a parallel work item, a negative test) shadow a
+// genuinely qualifying run and park the work item.
 // ---------------------------------------------------------------------------
 
 const WORKFLOW_SUMMARY_NAME = "report-swamp-workflow-summary-json";
@@ -591,6 +598,11 @@ interface WorkflowSummary {
   failures?: unknown[];
 }
 
+interface WorkflowRunCandidate {
+  summary: WorkflowSummary;
+  createdAt: string | undefined;
+}
+
 async function workflowSucceeded(
   gate: GateOf<"workflow-succeeded">,
   ctx: GateContext,
@@ -601,11 +613,21 @@ async function workflowSucceeded(
       "workflow run records unavailable in this execution context",
     );
   }
+  // Summary reports are versioned per WORKFLOW, not per run: each reported
+  // run writes a new version of the same record, so the default (latest-only)
+  // query surfaces exactly one run per workflow — whichever reported last.
+  // Sibling work items sharing a workflow overwrite each other's summaries.
+  // Query the version history explicitly so an overwritten qualifying run is
+  // still visible.
   let records: unknown[];
   try {
-    records = await ctx.queryData(
+    const latest = await ctx.queryData(
       `name == "${WORKFLOW_SUMMARY_NAME}" && isLatest == true && modelType == "workflow"`,
     );
+    const historical = await ctx.queryData(
+      `name == "${WORKFLOW_SUMMARY_NAME}" && isLatest == false && modelType == "workflow"`,
+    );
+    records = [...latest, ...historical];
   } catch (error) {
     return fail(
       gate,
@@ -615,6 +637,8 @@ async function workflowSucceeded(
     );
   }
 
+  const candidates: WorkflowRunCandidate[] = [];
+  const seenRunIds = new Set<string>();
   for (const record of records) {
     const rec = record as Record<string, unknown>;
     const ownerRef = rec.ownerRef;
@@ -627,8 +651,13 @@ async function workflowSucceeded(
       } catch {
         summary = null;
       }
+    } else if (typeof inline === "object" && inline !== null) {
+      // Some query surfaces return the JSON content already parsed.
+      summary = inline as WorkflowSummary;
     }
-    if (summary === null) {
+    if (summary === null && rec.isLatest !== false) {
+      // Content fetch by name resolves to the latest version only, so this
+      // fallback is meaningless for historical records.
       const content = await ctx.dataRepository.getContent(
         "workflow",
         ownerRef,
@@ -643,70 +672,105 @@ async function workflowSucceeded(
         continue;
       }
     }
+    if (summary === null) continue;
     if (summary.workflowName !== gate.config.workflow) continue;
-
-    if (summary.status !== "succeeded") {
-      return fail(
-        gate,
-        `latest run of workflow '${gate.config.workflow}' (${summary.workflowRunId}) has status '${summary.status}'${
-          summary.failed !== undefined && summary.failed > 0
-            ? ` with ${summary.failed} failed step(s)`
-            : ""
-        }`,
-      );
+    if (typeof summary.workflowRunId === "string") {
+      if (seenRunIds.has(summary.workflowRunId)) continue;
+      seenRunIds.add(summary.workflowRunId);
     }
 
-    const createdAt = rec.createdAt;
-    if (typeof createdAt === "string") {
-      const ranAt = new Date(createdAt).getTime();
-      const enteredAt = new Date(ctx.state.enteredAt).getTime();
-      if (ranAt < enteredAt) {
-        return fail(
-          gate,
-          `latest run of workflow '${gate.config.workflow}' predates the current entry into stage '${ctx.state.stageId}' — run it again for this cycle`,
-        );
-      }
-    }
-
-    for (const required of gate.config.requireStepOutputs ?? []) {
-      // Scope to this run's own data: in parallel use, sibling runs share
-      // the workflow, and an unscoped match would accept their outputs.
-      // Required names are logical ("evidence-test-run"); translate to the
-      // work item's physical instance name.
-      const physical = physicalStepOutput(required, ctx.workItemSlug);
-      const selfClause = ctx.selfName !== undefined
-        ? ` && modelName == "${ctx.selfName}"`
-        : "";
-      let outputs: unknown[];
-      try {
-        outputs = await ctx.queryData(
-          `workflowRunId == "${summary.workflowRunId}" && name == "${physical}"${selfClause}`,
-        );
-      } catch (error) {
-        return fail(
-          gate,
-          `step-output query failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-      if (outputs.length === 0) {
-        return fail(
-          gate,
-          `verified run ${summary.workflowRunId} did not write required output '${required}'${
-            ctx.selfName !== undefined ? ` into run '${ctx.selfName}'` : ""
-          }`,
-        );
-      }
-    }
-
-    return pass(gate);
+    candidates.push({
+      summary,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : undefined,
+    });
   }
 
-  return fail(
-    gate,
-    `no run record found for workflow '${gate.config.workflow}' — trigger the workflow first`,
+  if (candidates.length === 0) {
+    return fail(
+      gate,
+      `no run record found for workflow '${gate.config.workflow}' — trigger the workflow first`,
+    );
+  }
+
+  // Newest first: a pass prefers fresh evidence, and a fail reports the
+  // most recent attempt's disqualification.
+  candidates.sort((a, b) =>
+    (a.createdAt === undefined ? 0 : Date.parse(a.createdAt)) <
+        (b.createdAt === undefined ? 0 : Date.parse(b.createdAt))
+      ? 1
+      : -1
   );
+
+  const disqualifications: string[] = [];
+  for (const candidate of candidates) {
+    const reason = await disqualifyWorkflowRun(gate, ctx, candidate);
+    if (reason === null) return pass(gate);
+    disqualifications.push(reason);
+  }
+
+  const considered = candidates.length > 1
+    ? ` (${candidates.length} runs of this workflow were considered; none qualified)`
+    : "";
+  return fail(gate, `${disqualifications[0]}${considered}`);
+}
+
+/**
+ * Judge one run of the gate's workflow. Returns null when the run
+ * qualifies, otherwise the human-readable disqualification.
+ */
+async function disqualifyWorkflowRun(
+  gate: GateOf<"workflow-succeeded">,
+  ctx: GateContext,
+  candidate: WorkflowRunCandidate,
+): Promise<string | null> {
+  const { summary, createdAt } = candidate;
+
+  if (summary.status !== "succeeded") {
+    return `run of workflow '${gate.config.workflow}' (${summary.workflowRunId}) has status '${summary.status}'${
+      summary.failed !== undefined && summary.failed > 0
+        ? ` with ${summary.failed} failed step(s)`
+        : ""
+    }`;
+  }
+
+  if (createdAt !== undefined) {
+    const ranAt = new Date(createdAt).getTime();
+    const enteredAt = new Date(ctx.state.enteredAt).getTime();
+    if (ranAt < enteredAt) {
+      return `run of workflow '${gate.config.workflow}' (${summary.workflowRunId}) predates the current entry into stage '${ctx.state.stageId}' — run it again for this cycle`;
+    }
+  }
+
+  for (const required of gate.config.requireStepOutputs ?? []) {
+    // Scope to this run's own data: in parallel use, sibling runs share
+    // the workflow, and an unscoped match would accept their outputs.
+    // Required names are logical ("evidence-test-run"); translate to the
+    // work item's physical instance name.
+    const physical = physicalStepOutput(required, ctx.workItemSlug);
+    const selfClause = ctx.selfName !== undefined
+      ? ` && modelName == "${ctx.selfName}"`
+      : "";
+    let outputs: unknown[];
+    if (ctx.queryData === undefined) {
+      return "workflow run records unavailable in this execution context";
+    }
+    try {
+      outputs = await ctx.queryData(
+        `workflowRunId == "${summary.workflowRunId}" && name == "${physical}"${selfClause}`,
+      );
+    } catch (error) {
+      return `step-output query failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
+    if (outputs.length === 0) {
+      return `verified run ${summary.workflowRunId} did not write required output '${required}'${
+        ctx.selfName !== undefined ? ` into run '${ctx.selfName}'` : ""
+      }`;
+    }
+  }
+
+  return null;
 }
 
 /**

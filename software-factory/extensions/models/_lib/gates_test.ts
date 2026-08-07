@@ -1277,6 +1277,202 @@ Deno.test("workflow-succeeded: inline catalog content is used when present", asy
   assert(ok.pass, ok.reasons.join("; "));
 });
 
+Deno.test("workflow-succeeded: a failed sibling run does not shadow a qualifying run", async () => {
+  // Two runs of the same workflow: the newest failed (e.g. a parallel work
+  // item or a negative test), an earlier one — still after stage entry —
+  // succeeded. The gate must find the qualifying run instead of parking
+  // the work item on the failed one.
+  const failedRun = {
+    ...SUMMARY,
+    status: "failed",
+    failed: 1,
+    workflowRunId: "run-failed-newest",
+  };
+  const goodRun = { ...SUMMARY, workflowRunId: "run-good-earlier" };
+  const queryData = (predicate: string) => {
+    if (predicate.includes("report-swamp-workflow-summary-json")) {
+      return Promise.resolve([
+        {
+          ownerRef: "wf-id-2",
+          name: "report-swamp-workflow-summary-json",
+          createdAt: "2026-06-11T11:55:00.000Z",
+          content: JSON.stringify(failedRun),
+        },
+        {
+          ownerRef: "wf-id-1",
+          name: "report-swamp-workflow-summary-json",
+          createdAt: "2026-06-11T11:50:00.000Z",
+          content: JSON.stringify(goodRun),
+        },
+      ]);
+    }
+    if (predicate.includes('workflowRunId == "run-good-earlier"')) {
+      return Promise.resolve([{ name: "evidence-TEST-1-test-run" }]);
+    }
+    return Promise.resolve([]);
+  };
+  const dataRepository = {
+    findAllForModel: () => Promise.resolve([]),
+    getContent: () => Promise.resolve(null),
+  };
+  const ok = await run(
+    {
+      type: "workflow-succeeded",
+      config: {
+        workflow: "@acme/run-tests",
+        requireStepOutputs: ["evidence-test-run"],
+      },
+    },
+    makeContext({ queryData, dataRepository }),
+  );
+  assert(ok.pass, ok.reasons.join("; "));
+});
+
+Deno.test("workflow-succeeded: an overwritten summary version still qualifies", async () => {
+  // Summary reports are versioned per workflow: a sibling work item's run
+  // reporting later OVERWRITES the qualifying run's summary, leaving it
+  // only in the version history (isLatest == false). The gate must scan
+  // history, not just the latest version.
+  const failedSibling = {
+    ...SUMMARY,
+    status: "failed",
+    failed: 1,
+    workflowRunId: "run-sibling-latest",
+  };
+  const goodOverwritten = { ...SUMMARY, workflowRunId: "run-good-history" };
+  const queryData = (predicate: string) => {
+    if (predicate.includes("report-swamp-workflow-summary-json")) {
+      if (predicate.includes("isLatest == true")) {
+        return Promise.resolve([
+          {
+            ownerRef: "wf-id-1",
+            name: "report-swamp-workflow-summary-json",
+            isLatest: true,
+            createdAt: "2026-06-11T11:55:00.000Z",
+            content: JSON.stringify(failedSibling),
+          },
+        ]);
+      }
+      return Promise.resolve([
+        {
+          ownerRef: "wf-id-1",
+          name: "report-swamp-workflow-summary-json",
+          isLatest: false,
+          createdAt: "2026-06-11T11:50:00.000Z",
+          // Some query surfaces return content already parsed.
+          content: goodOverwritten,
+        },
+      ]);
+    }
+    if (predicate.includes('workflowRunId == "run-good-history"')) {
+      return Promise.resolve([{ name: "evidence-TEST-1-test-run" }]);
+    }
+    return Promise.resolve([]);
+  };
+  const dataRepository = {
+    findAllForModel: () => Promise.resolve([]),
+    getContent: () => Promise.resolve(null),
+  };
+  const ok = await run(
+    {
+      type: "workflow-succeeded",
+      config: {
+        workflow: "@acme/run-tests",
+        requireStepOutputs: ["evidence-test-run"],
+      },
+    },
+    makeContext({ queryData, dataRepository }),
+  );
+  assert(ok.pass, ok.reasons.join("; "));
+});
+
+Deno.test("workflow-succeeded: duplicate run records are considered once", async () => {
+  // The latest and historical queries can surface the same run (harnesses,
+  // replicated stores). It must not be double-counted.
+  const failedRun = {
+    ...SUMMARY,
+    status: "failed",
+    failed: 1,
+    workflowRunId: "run-dup",
+  };
+  const record = {
+    ownerRef: "wf-id-1",
+    name: "report-swamp-workflow-summary-json",
+    createdAt: "2026-06-11T11:55:00.000Z",
+    content: JSON.stringify(failedRun),
+  };
+  const queryData = (predicate: string) => {
+    if (predicate.includes("report-swamp-workflow-summary-json")) {
+      return Promise.resolve([record]);
+    }
+    return Promise.resolve([]);
+  };
+  const dataRepository = {
+    findAllForModel: () => Promise.resolve([]),
+    getContent: () => Promise.resolve(null),
+  };
+  const result = await run(
+    {
+      type: "workflow-succeeded",
+      config: { workflow: "@acme/run-tests" },
+    },
+    makeContext({ queryData, dataRepository }),
+  );
+  assert(!result.pass);
+  // One run, seen through two queries: no "N runs considered" suffix.
+  assert(
+    !result.reasons[0].includes("runs of this workflow were considered"),
+    result.reasons[0],
+  );
+});
+
+Deno.test("workflow-succeeded: when no run qualifies, the newest run's reason is reported", async () => {
+  const failedNewest = {
+    ...SUMMARY,
+    status: "failed",
+    failed: 2,
+    workflowRunId: "run-newest",
+  };
+  const staleOlder = { ...SUMMARY, workflowRunId: "run-stale" };
+  const queryData = (predicate: string) => {
+    if (predicate.includes("report-swamp-workflow-summary-json")) {
+      return Promise.resolve([
+        {
+          ownerRef: "wf-id-1",
+          name: "report-swamp-workflow-summary-json",
+          createdAt: "2026-06-11T09:00:00.000Z", // predates stage entry
+          content: JSON.stringify(staleOlder),
+        },
+        {
+          ownerRef: "wf-id-2",
+          name: "report-swamp-workflow-summary-json",
+          createdAt: "2026-06-11T11:55:00.000Z",
+          content: JSON.stringify(failedNewest),
+        },
+      ]);
+    }
+    return Promise.resolve([]);
+  };
+  const dataRepository = {
+    findAllForModel: () => Promise.resolve([]),
+    getContent: () => Promise.resolve(null),
+  };
+  const result = await run(
+    {
+      type: "workflow-succeeded",
+      config: { workflow: "@acme/run-tests" },
+    },
+    makeContext({ queryData, dataRepository }),
+  );
+  assert(!result.pass);
+  assertStringIncludes(result.reasons[0], "run-newest");
+  assertStringIncludes(result.reasons[0], "'failed'");
+  assertStringIncludes(
+    result.reasons[0],
+    "2 runs of this workflow were considered",
+  );
+});
+
 Deno.test("workflow-succeeded: unavailable query machinery fails gracefully", async () => {
   const result = await run(
     {
