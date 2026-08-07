@@ -231,6 +231,12 @@ function latest(
   return versions[versions.length - 1];
 }
 
+function journalEvents(harness: Harness, event: string) {
+  return (harness.store.get("journal-TEST-1") ?? []).filter(
+    (entry) => entry.event === event,
+  );
+}
+
 // The status view is now a queryable record (`status-<slug>` /
 // `status-_factory`), not a log line: read the most-recently-written status
 // record, exactly as a `swamp data query` on the latest version would.
@@ -337,9 +343,53 @@ Deno.test("start: per-work-item state, definition version, journal", async () =>
   assertEquals(state.cycles, { planning: 1 });
   assertEquals(state.status, "active");
   assertEquals(state.definitionVersion, 3);
+  assertEquals(typeof state.definitionHash, "string");
+  assertEquals((state.definitionHash as string).length, 64);
   const journal = latest(harness, "journal-TEST-1");
   assertEquals(journal.event, "started");
   assertEquals(journal.workItem, "TEST-1");
+});
+
+Deno.test("definition drift: unchanged definitions journal nothing", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  await recordPlan(harness);
+
+  assertEquals(journalEvents(harness, "definition-changed"), []);
+});
+
+Deno.test("definition drift: journals exactly once per changed definition", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  const oldHash = latest(harness, "state-TEST-1").definitionHash;
+  (harness.def.stages as { id: string; maxCycles?: number }[])[0].maxCycles = 4;
+
+  await recordPlan(harness);
+  const events = journalEvents(harness, "definition-changed");
+  assertEquals(events.length, 1);
+  const payload = events[0].payload as Record<string, unknown>;
+  assertEquals(payload.oldHash, oldHash);
+  assert(payload.oldHash !== payload.newHash);
+  assertEquals(payload.stageId, "planning");
+  assertEquals(payload.cycle, 1);
+  assertEquals(payload.definitionVersion, 3);
+
+  await recordPlan(harness, "build the thing again");
+  assertEquals(journalEvents(harness, "definition-changed").length, 1);
+});
+
+Deno.test("definition drift: legacy state backfills silently then catches drift", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  delete latest(harness, "state-TEST-1").definitionHash;
+
+  await recordPlan(harness);
+  assertEquals(journalEvents(harness, "definition-changed"), []);
+  assertEquals(typeof latest(harness, "state-TEST-1").definitionHash, "string");
+
+  (harness.def.stages as { id: string; maxCycles?: number }[])[0].maxCycles = 4;
+  await recordPlan(harness, "changed definition");
+  assertEquals(journalEvents(harness, "definition-changed").length, 1);
 });
 
 Deno.test("start: refuses to start the same work item twice, allows others", async () => {

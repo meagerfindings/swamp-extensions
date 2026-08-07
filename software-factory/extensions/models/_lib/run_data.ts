@@ -46,6 +46,7 @@ export const RunStateSchema = z.object({
   enteredAt: z.string(),
   status: z.enum(["active", "terminal"]),
   definitionVersion: z.number().int().positive(),
+  definitionHash: z.string().optional(),
   startedAt: z.string(),
 });
 

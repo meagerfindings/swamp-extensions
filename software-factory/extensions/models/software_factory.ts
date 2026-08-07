@@ -214,6 +214,27 @@ async function loadFactoryArgs(
   return { args: parsed.data, definitionName };
 }
 
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+        .map(([key, child]) => [key, canonicalize(child)]),
+    );
+  }
+  return value;
+}
+
+async function definitionHash(args: FactoryArguments): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(canonicalize(args)));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(
+    new Uint8Array(digest),
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 /** Load one work item's run view on this instance. */
 async function viewFor(
   context: Ctx,
@@ -412,6 +433,48 @@ async function writeJournal(
     workItem,
     at: new Date().toISOString(),
   });
+}
+
+/**
+ * Make definition edits visible without preventing active runs from using the
+ * new definition. Legacy states adopt their first observed hash silently.
+ */
+async function noteDefinitionDrift(
+  context: Ctx,
+  args: FactoryArguments,
+  state: RunState,
+  workItem: string,
+  slug: string,
+): Promise<{ name: string }[]> {
+  const newHash = await definitionHash(args);
+  if (state.definitionHash === newHash) return [];
+
+  const oldHash = state.definitionHash;
+  state.definitionHash = newHash;
+  const handles = [
+    await context.writeResource(
+      "state",
+      stateInstance(slug),
+      state as unknown as Record<string, unknown>,
+    ),
+  ];
+  if (oldHash !== undefined) {
+    handles.push(
+      await writeJournal(context, workItem, slug, {
+        event: "definition-changed",
+        stageId: state.stageId,
+        summary: `Factory definition changed while '${workItem}' was active`,
+        payload: {
+          oldHash,
+          newHash,
+          stageId: state.stageId,
+          cycle: state.cycles[state.stageId],
+          definitionVersion: context.definition?.version,
+        },
+      }),
+    );
+  }
+  return handles;
 }
 
 /**
@@ -1304,6 +1367,7 @@ export const model = {
         }
 
         const now = new Date().toISOString();
+        const hash = await definitionHash(args);
         const handles = [];
         handles.push(
           await context.writeResource("state", stateInstance(slug), {
@@ -1313,6 +1377,7 @@ export const model = {
             enteredAt: now,
             status: "active",
             definitionVersion: context.definition?.version ?? 1,
+            definitionHash: hash,
             startedAt: now,
           }),
         );
@@ -1365,6 +1430,7 @@ export const model = {
           throw new Error("Definition has no initial stage.");
         }
         const now = new Date().toISOString();
+        const hash = await definitionHash(args);
         const handles = [];
         handles.push(
           await context.writeResource("state", stateInstance(slug), {
@@ -1374,6 +1440,7 @@ export const model = {
             enteredAt: now,
             status: "active",
             definitionVersion: context.definition?.version ?? 1,
+            definitionHash: hash,
             startedAt: now,
           }),
         );
@@ -1426,6 +1493,13 @@ export const model = {
         const slug = workItemSlug(workItem);
         const view = await viewFor(context, slug);
         const state = requireState(view, workItem);
+        const handles = await noteDefinitionDrift(
+          context,
+          args,
+          state,
+          workItem,
+          slug,
+        );
         requireActive(state);
         const stage = requireCurrentStage(args, state);
 
@@ -1474,7 +1548,6 @@ export const model = {
             [stage.id]: { cycle, count: attempt },
           },
         };
-        const handles = [];
         handles.push(
           await context.writeResource(
             "state",
@@ -1560,6 +1633,13 @@ export const model = {
         const slug = workItemSlug(workItem);
         const view = await viewFor(context, slug);
         const state = requireState(view, workItem);
+        const handles = await noteDefinitionDrift(
+          context,
+          args,
+          state,
+          workItem,
+          slug,
+        );
         requireActive(state);
         const stage = requireCurrentStage(args, state);
 
@@ -1620,7 +1700,6 @@ export const model = {
           recordedAt: new Date().toISOString(),
           note: methodArgs.note,
         };
-        const handles = [];
         const written = await context.writeResource(
           "artifact",
           artifactInstance(slug, spec.name),
@@ -1686,6 +1765,13 @@ export const model = {
         const slug = workItemSlug(workItem);
         const view = await viewFor(context, slug);
         const state = requireState(view, workItem);
+        const handles = await noteDefinitionDrift(
+          context,
+          args,
+          state,
+          workItem,
+          slug,
+        );
         requireActive(state);
         const stage = requireCurrentStage(args, state);
 
@@ -1736,7 +1822,6 @@ export const model = {
           );
         }
 
-        const handles = [];
         const written = await context.writeResource(
           "evidence",
           evidenceInstance(slug, methodArgs.name),
@@ -1800,6 +1885,13 @@ export const model = {
         const slug = workItemSlug(workItem);
         const view = await viewFor(context, slug);
         const state = requireState(view, workItem);
+        const handles = await noteDefinitionDrift(
+          context,
+          args,
+          state,
+          workItem,
+          slug,
+        );
         requireActive(state);
 
         const found = findArtifactSpec(args, methodArgs.artifact);
@@ -1849,7 +1941,6 @@ export const model = {
           payload: { ...payload, findings: updated },
           resolvedAt: new Date().toISOString(),
         };
-        const handles = [];
         const written = await context.writeResource(
           "artifact",
           artifactInstance(slug, methodArgs.artifact),
@@ -1951,6 +2042,13 @@ export const model = {
         const slug = workItemSlug(workItem);
         const view = await viewFor(context, slug);
         const state = requireState(view, workItem);
+        const handles = await noteDefinitionDrift(
+          context,
+          args,
+          state,
+          workItem,
+          slug,
+        );
         requireActive(state);
         const stage = requireCurrentStage(args, state);
         const transition = resolveTransition(
@@ -2006,9 +2104,9 @@ export const model = {
           enteredAt: now,
           status: target.terminal === true ? "terminal" : "active",
           definitionVersion: state.definitionVersion,
+          definitionHash: state.definitionHash,
           startedAt: state.startedAt,
         };
-        const handles = [];
         handles.push(
           await context.writeResource(
             "state",
@@ -2263,6 +2361,13 @@ async function recordDecision(
   const slug = workItemSlug(workItem);
   const view = await viewFor(context, slug);
   const state = requireState(view, workItem);
+  const handles = await noteDefinitionDrift(
+    context,
+    args,
+    state,
+    workItem,
+    slug,
+  );
   requireActive(state);
 
   const knownIds = allApprovalGateIds(args);
@@ -2320,7 +2425,6 @@ async function recordDecision(
       }
       : undefined,
   };
-  const handles = [];
   handles.push(
     await context.writeResource(
       "approval",
