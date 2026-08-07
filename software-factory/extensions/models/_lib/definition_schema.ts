@@ -42,6 +42,16 @@ export const DEFAULT_MAX_DISPATCHES = 2;
 /** Reserved approval-id prefix for cycle-limit overrides. */
 export const CYCLE_OVERRIDE_PREFIX = "cycle-override:";
 
+/**
+ * Approval gate-id prefix granting one extra dispatch of a stage's CURRENT
+ * entry after the runaway-loop guard has tripped — the dispatch counterpart
+ * of `cycle-override:`. One grant = one extra dispatch, scoped to the
+ * (stage, cycle) at which it was approved; re-entering the stage does not
+ * inherit it. Without this, a wasted dispatch (recorded but never executed)
+ * on a stage with no self-re-entry path leaves abort as the only escape.
+ */
+export const DISPATCH_OVERRIDE_PREFIX = "dispatch-override:";
+
 export const SeveritySchema = z.enum(["critical", "high", "medium", "low"]);
 export type Severity = z.infer<typeof SeveritySchema>;
 

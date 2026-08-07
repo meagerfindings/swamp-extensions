@@ -824,6 +824,95 @@ Deno.test("record_dispatch: third dispatch trips the runaway-loop guard", async 
   assertStringIncludes(err.message, "artifact 'plan'");
 });
 
+Deno.test("record_dispatch: a human dispatch-override grants exactly one more dispatch", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  await dispatch(harness); // attempt 1
+  await dispatch(harness); // attempt 2 — cap reached
+
+  await assertRejects(
+    () =>
+      model.methods.record_dispatch.execute({ workItem: WI }, harness.context),
+    Error,
+    "runaway-loop-suspected",
+  );
+
+  // The recovery path: a human grants one extra dispatch for THIS entry.
+  await model.methods.approve.execute(
+    {
+      workItem: WI,
+      gateId: "dispatch-override:planning",
+      actor: "adam",
+      note: "attempt 2 was recorded but the workflow never executed",
+    },
+    harness.context,
+  );
+
+  await dispatch(harness); // attempt 3 — allowed by the grant
+  const state = latest(harness, "state-TEST-1");
+  assertEquals(
+    (state.dispatches as Record<string, { cycle: number; count: number }>)
+      .planning,
+    { cycle: 1, count: 3 },
+  );
+
+  // One grant = one dispatch: the next attempt trips the guard again.
+  const err = await assertRejects(
+    () =>
+      model.methods.record_dispatch.execute({ workItem: WI }, harness.context),
+    Error,
+  );
+  assertStringIncludes(err.message, "runaway-loop-suspected");
+  assertStringIncludes(err.message, "dispatch-override:planning");
+});
+
+Deno.test("record_dispatch: a dispatch-override does not leak into a later entry", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  await dispatch(harness);
+  await dispatch(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "dispatch-override:planning", actor: "adam" },
+    harness.context,
+  );
+  await dispatch(harness); // the granted third attempt (cycle 1)
+
+  // Leave planning and come back: a fresh entry (cycle 2).
+  await recordPlan(harness);
+  await model.methods.advance.execute(
+    { workItem: WI, transition: "submit" },
+    harness.context,
+  );
+  await dispatch(harness); // review
+  await model.methods.advance.execute(
+    { workItem: WI, transition: "rework" },
+    harness.context,
+  );
+
+  await dispatch(harness); // planning cycle 2, attempt 1
+  await dispatch(harness); // attempt 2 — cap; cycle-1 grant must not apply
+  const err = await assertRejects(
+    () =>
+      model.methods.record_dispatch.execute({ workItem: WI }, harness.context),
+    Error,
+  );
+  assertStringIncludes(err.message, "runaway-loop-suspected");
+});
+
+Deno.test("approve: dispatch-override targeting an unknown stage is rejected", async () => {
+  const harness = buildHarness();
+  await startRun(harness);
+  await assertRejects(
+    () =>
+      model.methods.approve.execute(
+        { workItem: WI, gateId: "dispatch-override:nowhere", actor: "adam" },
+        harness.context,
+      ),
+    Error,
+    "unknown stage",
+  );
+});
+
 Deno.test("stage-executed: advancing a work stage requires a dispatch", async () => {
   const harness = buildHarness();
   await startRun(harness);

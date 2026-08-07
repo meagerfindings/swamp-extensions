@@ -26,6 +26,7 @@ import {
   allApprovalGateIds,
   celName,
   CYCLE_OVERRIDE_PREFIX,
+  DISPATCH_OVERRIDE_PREFIX,
   FactoryArgumentsSchema,
   findArtifactSpec,
   findStage,
@@ -280,6 +281,25 @@ function approvedOverrides(view: RunView, stageId: string): number {
   return records.filter((r) => r.decision === "approved").length;
 }
 
+/**
+ * Extra dispatches a human has granted for the CURRENT entry into a stage.
+ * Unlike cycle overrides (which count cumulatively against cumulative
+ * entries), a dispatch override is scoped to the (stage, cycle) at which it
+ * was approved: a grant spent — or never used — in one entry must not
+ * silently expand every later entry's budget.
+ */
+function approvedDispatchOverrides(
+  view: RunView,
+  stageId: string,
+  cycle: number,
+): number {
+  const records = view.approvals.get(`${DISPATCH_OVERRIDE_PREFIX}${stageId}`) ??
+    [];
+  return records.filter((r) =>
+    r.decision === "approved" && r.stageId === stageId && r.cycle === cycle
+  ).length;
+}
+
 interface CycleLimit {
   entries: number;
   limit: number;
@@ -532,7 +552,9 @@ function formatDispatchFeedback(
   lines.push(
     fatal
       ? `runaway-loop-suspected: stage '${stage.id}' dispatched ${attempt} time(s) this entry ` +
-        `(cycle ${cycle}, limit ${limit}) — refusing to dispatch again.`
+        `(cycle ${cycle}, limit ${limit}) — refusing to dispatch again. If a human judges ` +
+        `another dispatch is warranted (e.g. an attempt was recorded but never executed), ` +
+        `they may grant exactly one more with: approve gateId=${DISPATCH_OVERRIDE_PREFIX}${stage.id}`
       : `repeat-dispatch warning: stage '${stage.id}' dispatched ${attempt}/${limit} time(s) ` +
         `this entry (cycle ${cycle}). One dispatch left before the loop guard hard-fails.`,
   );
@@ -746,7 +768,10 @@ async function buildStatus(
     dispatch: {
       cycle,
       attempts: dispatchAttempts(state, stage.id, cycle),
-      limit: maxDispatchesFor(stage),
+      // Includes human-granted dispatch-override:<stage> grants for this
+      // entry, so the packet shows the budget record_dispatch will enforce.
+      limit: maxDispatchesFor(stage) +
+        approvedDispatchOverrides(view, stage.id, cycle),
       // A work-bearing stage must be dispatched (record_dispatch) before it
       // can advance, so its execution is provable and can't be skipped.
       required: stage.work !== undefined,
@@ -1418,7 +1443,11 @@ export const model = {
         }
 
         const cycle = currentCycle(state);
-        const limit = maxDispatchesFor(stage);
+        // A human may expand this entry's budget one dispatch at a time via
+        // approve gateId=dispatch-override:<stage> — the recovery path when
+        // an attempt was consumed by a dispatch that never actually ran.
+        const limit = maxDispatchesFor(stage) +
+          approvedDispatchOverrides(view, stage.id, cycle);
         const attempt = dispatchAttempts(state, stage.id, cycle) + 1;
 
         // Hard stop: the runaway-loop guard. Don't write — the previous
@@ -2237,12 +2266,23 @@ async function recordDecision(
   requireActive(state);
 
   const knownIds = allApprovalGateIds(args);
-  const isOverride = decision.gateId.startsWith(CYCLE_OVERRIDE_PREFIX);
-  if (isOverride) {
+  const isCycleOverride = decision.gateId.startsWith(CYCLE_OVERRIDE_PREFIX);
+  const isDispatchOverride = decision.gateId.startsWith(
+    DISPATCH_OVERRIDE_PREFIX,
+  );
+  const isOverride = isCycleOverride || isDispatchOverride;
+  if (isCycleOverride) {
     const stageId = decision.gateId.slice(CYCLE_OVERRIDE_PREFIX.length);
     if (findStage(args, stageId) === undefined) {
       throw new Error(
         `Cycle override targets unknown stage '${stageId}'.`,
+      );
+    }
+  } else if (isDispatchOverride) {
+    const stageId = decision.gateId.slice(DISPATCH_OVERRIDE_PREFIX.length);
+    if (findStage(args, stageId) === undefined) {
+      throw new Error(
+        `Dispatch override targets unknown stage '${stageId}'.`,
       );
     }
   } else if (!knownIds.has(decision.gateId)) {
