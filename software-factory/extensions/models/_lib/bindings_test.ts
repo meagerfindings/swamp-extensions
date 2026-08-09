@@ -56,6 +56,8 @@ function viewWith(): RunView {
     ]]),
     validations: new Map(),
     approvals: new Map(),
+    approvalHistory: new Map(),
+    approvalHistoryIssues: new Map(),
   };
 }
 
