@@ -151,6 +151,22 @@ and manifest, missing selected records, and stale decisions. `approve` and
 gates fail closed against legacy unbound records; unbound gates continue to
 accept legacy decisions. Rejections block only the exact matching digest.
 
+### Recovery approval notes
+
+Engine-owned `cycle-override:<stage>` and `dispatch-override:<stage>` approvals
+expand runtime safety budgets, so their approval notes use this strict form:
+
+```text
+gateId=<exact override gate id>; failureSignature=<nonblank correlation value>
+```
+
+Notes are limited to 1024 characters. Missing, generic, malformed, duplicate,
+or unknown fields are rejected before any run-data write; accepted notes are
+stored verbatim. `failureSignature` is an audit correlation value. The generic
+factory verifies that it is present but cannot validate it against
+product-specific evidence; a product-specific contract must provide that
+meaning.
+
 ## The work-item summary report
 
 `summary` prints a linear markdown history of a work item's run — the back

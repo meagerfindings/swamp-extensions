@@ -2361,6 +2361,16 @@ async function recordDecision(
   const slug = workItemSlug(workItem);
   const view = await viewFor(context, slug);
   const state = requireState(view, workItem);
+
+  const isCycleOverride = decision.gateId.startsWith(CYCLE_OVERRIDE_PREFIX);
+  const isDispatchOverride = decision.gateId.startsWith(
+    DISPATCH_OVERRIDE_PREFIX,
+  );
+  const isOverride = isCycleOverride || isDispatchOverride;
+  if (decision.decision === "approved" && isOverride) {
+    validateRecoveryApprovalNote(decision);
+  }
+
   const handles = await noteDefinitionDrift(
     context,
     args,
@@ -2371,11 +2381,6 @@ async function recordDecision(
   requireActive(state);
 
   const knownIds = allApprovalGateIds(args);
-  const isCycleOverride = decision.gateId.startsWith(CYCLE_OVERRIDE_PREFIX);
-  const isDispatchOverride = decision.gateId.startsWith(
-    DISPATCH_OVERRIDE_PREFIX,
-  );
-  const isOverride = isCycleOverride || isDispatchOverride;
   if (isCycleOverride) {
     const stageId = decision.gateId.slice(CYCLE_OVERRIDE_PREFIX.length);
     if (findStage(args, stageId) === undefined) {
@@ -2469,6 +2474,80 @@ async function recordDecision(
     },
   );
   return { dataHandles: handles };
+}
+
+const MAX_RECOVERY_NOTE_LENGTH = 1024;
+const GENERIC_ASSENT = new Set(["approve", "approved", "yes"]);
+
+/**
+ * Recovery approval grammar (persisted verbatim after validation):
+ *
+ *   gateId=<exact gate id>; failureSignature=<nonblank correlation value>
+ *
+ * Whitespace around fields is insignificant. Keys are case-sensitive;
+ * duplicate and unknown keys are rejected. A failureSignature is deliberately
+ * opaque to this generic engine: it proves the human named a failure, but only
+ * a product-specific contract can validate that value against evidence.
+ */
+function validateRecoveryApprovalNote(
+  decision: { gateId: string; note?: string },
+): void {
+  const note = decision.note;
+  if (note === undefined || note.trim().length === 0) {
+    throw new Error(
+      `Recovery approval '${decision.gateId}' requires a structured note.`,
+    );
+  }
+  if (note.length > MAX_RECOVERY_NOTE_LENGTH) {
+    throw new Error(
+      `Recovery approval note exceeds ${MAX_RECOVERY_NOTE_LENGTH} characters.`,
+    );
+  }
+  const assent = note.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, "");
+  if (GENERIC_ASSENT.has(assent)) {
+    throw new Error(
+      `Recovery approval note cannot be generic assent; use the structured gateId grammar.`,
+    );
+  }
+
+  const fields = new Map<string, string>();
+  for (const rawPart of note.split(";")) {
+    const part = rawPart.trim();
+    const separator = part.indexOf("=");
+    if (part.length === 0 || separator <= 0) {
+      throw new Error(
+        `Malformed recovery approval note; expected semicolon-delimited key=value fields.`,
+      );
+    }
+    const key = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
+    if (value.length === 0) {
+      throw new Error(`Recovery approval note field '${key}' cannot be blank.`);
+    }
+    if (fields.has(key)) {
+      throw new Error(`Duplicate recovery approval note field '${key}'.`);
+    }
+    if (!["gateId", "failureSignature"].includes(key)) {
+      throw new Error(`Unknown recovery approval note field '${key}'.`);
+    }
+    fields.set(key, value);
+  }
+
+  if (fields.get("gateId") !== decision.gateId) {
+    throw new Error(
+      `Recovery approval note must include exact gateId=${decision.gateId}.`,
+    );
+  }
+  if (!fields.has("failureSignature")) {
+    throw new Error(
+      `Recovery approval '${decision.gateId}' requires failureSignature.`,
+    );
+  }
+  if (fields.size !== 2) {
+    throw new Error(
+      `Recovery approval note must contain exactly gateId and failureSignature.`,
+    );
+  }
 }
 
 /**

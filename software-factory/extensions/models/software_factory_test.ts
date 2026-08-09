@@ -893,7 +893,8 @@ Deno.test("record_dispatch: a human dispatch-override grants exactly one more di
       workItem: WI,
       gateId: "dispatch-override:planning",
       actor: "adam",
-      note: "attempt 2 was recorded but the workflow never executed",
+      note:
+        "gateId=dispatch-override:planning; failureSignature=workflow-never-executed-attempt-2",
     },
     harness.context,
   );
@@ -922,7 +923,13 @@ Deno.test("record_dispatch: a dispatch-override does not leak into a later entry
   await dispatch(harness);
   await dispatch(harness);
   await model.methods.approve.execute(
-    { workItem: WI, gateId: "dispatch-override:planning", actor: "adam" },
+    {
+      workItem: WI,
+      gateId: "dispatch-override:planning",
+      actor: "adam",
+      note:
+        "gateId=dispatch-override:planning; failureSignature=cycle-1-budget-exhausted",
+    },
     harness.context,
   );
   await dispatch(harness); // the granted third attempt (cycle 1)
@@ -955,7 +962,13 @@ Deno.test("approve: dispatch-override targeting an unknown stage is rejected", a
   await assertRejects(
     () =>
       model.methods.approve.execute(
-        { workItem: WI, gateId: "dispatch-override:nowhere", actor: "adam" },
+        {
+          workItem: WI,
+          gateId: "dispatch-override:nowhere",
+          actor: "adam",
+          note:
+            "gateId=dispatch-override:nowhere; failureSignature=unknown-stage",
+        },
         harness.context,
       ),
     Error,
@@ -1412,7 +1425,7 @@ Deno.test("cycle limits: entry past maxCycles parks for human override", async (
       workItem: WI,
       gateId: "cycle-override:review",
       actor: "adam",
-      note: "one more round",
+      note: "gateId=cycle-override:review; failureSignature=review-cycle-limit",
     },
     harness.context,
   );
@@ -1448,12 +1461,125 @@ Deno.test("approve: unknown gate ids are rejected with the known list", async ()
   const badOverride = await assertRejects(
     () =>
       model.methods.approve.execute(
-        { workItem: WI, gateId: "cycle-override:nowhere", actor: "adam" },
+        {
+          workItem: WI,
+          gateId: "cycle-override:nowhere",
+          actor: "adam",
+          note: "gateId=cycle-override:nowhere; failureSignature=unknown-stage",
+        },
         harness.context,
       ),
     Error,
   );
   assertStringIncludes(badOverride.message, "unknown stage");
+});
+
+Deno.test("approve: recovery notes fail closed without writing any resource", async () => {
+  const invalidNotes: Array<[string, string | undefined]> = [
+    ["missing", undefined],
+    ["blank", "  \t"],
+    ["generic approved", "  APPROVED!!!  "],
+    ["generic approve", "...Approve..."],
+    ["generic yes", " Y E S! "],
+    ["oversized", "x".repeat(1025)],
+    ["malformed", "gateId cycle-override:review"],
+    [
+      "duplicate",
+      "gateId=cycle-override:review; gateId=cycle-override:review; failureSignature=x",
+    ],
+    [
+      "unknown key",
+      "gateId=cycle-override:review; failureSignature=x; reason=y",
+    ],
+    [
+      "wrong gate",
+      "gateId=cycle-override:planning; failureSignature=x",
+    ],
+    ["missing signature", "gateId=cycle-override:review"],
+  ];
+
+  for (const [label, note] of invalidNotes) {
+    for (
+      const gateId of [
+        "cycle-override:review",
+        "dispatch-override:review",
+      ]
+    ) {
+      const harness = buildHarness();
+      await startRun(harness);
+      // Make drift detectable: validation must still happen before its journal
+      // and state bookkeeping writes.
+      const stateHash = latest(harness, "state-TEST-1").definitionHash;
+      (harness.def.stages as { id: string; maxCycles?: number }[])[0]
+        .maxCycles = 4;
+      const writesBefore = harness.writeOrder.length;
+      await assertRejects(
+        () =>
+          model.methods.approve.execute(
+            { workItem: WI, gateId, actor: "adam", note },
+            harness.context,
+          ),
+        Error,
+      );
+      assertEquals(
+        harness.writeOrder.length,
+        writesBefore,
+        `${label} (${gateId}) wrote a resource`,
+      );
+      assertEquals(latest(harness, "state-TEST-1").definitionHash, stateHash);
+      assertEquals(journalEvents(harness, "definition-changed"), []);
+    }
+  }
+});
+
+Deno.test("approve/reject: ordinary failures retain definition-drift writes", async () => {
+  for (const decision of ["approved", "rejected"] as const) {
+    const harness = buildHarness();
+    await startRun(harness);
+    const oldHash = latest(harness, "state-TEST-1").definitionHash;
+    (harness.def.stages as { id: string; maxCycles?: number }[])[0]
+      .maxCycles = 4;
+
+    await assertRejects(() => {
+      const input = {
+        workItem: WI,
+        gateId: "unknown-ordinary-gate",
+        actor: "adam",
+      };
+      return decision === "approved"
+        ? model.methods.approve.execute(input, harness.context)
+        : model.methods.reject.execute(
+          { ...input, note: "not acceptable" },
+          harness.context,
+        );
+    }, Error);
+
+    const events = journalEvents(harness, "definition-changed");
+    assertEquals(events.length, 1);
+    assertEquals(
+      (events[0].payload as Record<string, unknown>).oldHash,
+      oldHash,
+    );
+    assert(latest(harness, "state-TEST-1").definitionHash !== oldHash);
+  }
+});
+
+Deno.test("approve: exact recovery gate and failure signature accepts and preserves note", async () => {
+  for (
+    const gateId of [
+      "cycle-override:review",
+      "dispatch-override:review",
+    ]
+  ) {
+    const harness = buildHarness();
+    await startRun(harness);
+    const note = ` gateId=${gateId} ; failureSignature=attempt-2-timeout `;
+    await model.methods.approve.execute(
+      { workItem: WI, gateId, actor: "adam", note },
+      harness.context,
+    );
+    assertEquals(latest(harness, `approval-TEST-1-${gateId}`).note, note);
+  }
 });
 
 Deno.test("approval records are work-item- and cycle-scoped envelopes", async () => {
@@ -1889,7 +2015,13 @@ Deno.test("cycle overrides are structural and never carry a subject", async () =
   const harness = buildHarness(boundDefinition());
   await startRun(harness);
   await model.methods.approve.execute(
-    { workItem: WI, gateId: "cycle-override:review", actor: "adam" },
+    {
+      workItem: WI,
+      gateId: "cycle-override:review",
+      actor: "adam",
+      note:
+        "gateId=cycle-override:review; failureSignature=structural-cycle-recovery",
+    },
     harness.context,
   );
   const record = latest(harness, "approval-TEST-1-cycle-override:review");
