@@ -38,9 +38,7 @@ export function memoryRepository(
     findAllForModel: (_type, _modelId) => {
       const out: { name: string; version: number }[] = [];
       for (const [name, versions] of store) {
-        for (let i = 0; i < versions.length; i++) {
-          out.push({ name, version: i + 1 });
-        }
+        if (versions.length > 0) out.push({ name, version: versions.length });
       }
       return Promise.resolve(out);
     },
@@ -57,6 +55,8 @@ export function memoryRepository(
           : new TextEncoder().encode(JSON.stringify(data)),
       );
     },
+    listVersions: (_type, _modelId, dataName) =>
+      Promise.resolve((store.get(dataName) ?? []).map((_, i) => i + 1)),
   };
 }
 
@@ -156,9 +156,14 @@ Deno.test("loadRunView: scoped to one work item's slug-namespaced records", asyn
   assertEquals(view.artifacts.get("plan")?.latest.payload, { v: 2 });
   assertEquals(view.evidence.get("change-request")?.latest.cycle, 2);
   const approvals = view.approvals.get("plan-approval");
-  assertEquals(approvals?.length, 2);
-  assertEquals(approvals?.[0].decision, "rejected");
-  assertEquals(approvals?.[1].decision, "approved");
+  assertEquals(approvals?.length, 1);
+  assertEquals(approvals?.[0].decision, "approved");
+  assertEquals(
+    view.approvalHistory.get("plan-approval")?.map((approval) =>
+      approval.resourceVersion
+    ),
+    [1, 2],
+  );
 
   // ISSUE-2's view is fully independent — no version interleaving.
   const other = await loadRunView(repo, "type", "id", "ISSUE-2");
@@ -217,6 +222,36 @@ Deno.test("loadRunView: empty store yields empty view", async () => {
   assertEquals(view.artifacts.size, 0);
   assertEquals(view.evidence.size, 0);
   assertEquals(view.approvals.size, 0);
+});
+
+Deno.test("loadRunView: approval history requires the exact opaque work item, not its slug literal", async () => {
+  const opaqueWorkItem = "https://tracker.test/work items/1";
+  const slug = workItemSlug(opaqueWorkItem);
+  const repo = memoryRepository({
+    [`approval-${slug}-plan-approval`]: [{
+      gateId: "plan-approval",
+      workItem: slug,
+      decision: "approved",
+      actor: "forged",
+      stageId: "review",
+      cycle: 1,
+      decidedAt: "2026-01-01T00:00:00.000Z",
+    }],
+  });
+
+  const view = await loadRunView(
+    repo,
+    "type",
+    "id",
+    slug,
+    opaqueWorkItem,
+  );
+  assertEquals(view.approvals.size, 0);
+  assertEquals(view.approvalHistory.size, 0);
+  assertEquals(
+    view.approvalHistoryIssues.get("plan-approval")?.[0].kind,
+    "unavailable",
+  );
 });
 
 Deno.test("loadAllRunStates: overview across all work items", async () => {

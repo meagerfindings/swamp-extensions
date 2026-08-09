@@ -34,6 +34,7 @@ import {
   approvalGatesInScope,
   canonicalJson,
   computeApprovalSubject,
+  computeApprovalSubjectContract,
   describeSubject,
   includeDefinition,
   includeRun,
@@ -227,6 +228,8 @@ function view(opts?: {
     evidence: new Map(opts?.evidence ?? []),
     validations: new Map(),
     approvals: new Map(),
+    approvalHistory: new Map(),
+    approvalHistoryIssues: new Map(),
   };
 }
 
@@ -318,6 +321,8 @@ Deno.test("computeApprovalSubject: selection order follows the config, not the m
     evidence: new Map([["test-run", evidence({ name: "test-run" })]]),
     validations: new Map(),
     approvals: new Map(),
+    approvalHistory: new Map(),
+    approvalHistoryIssues: new Map(),
   };
   const reverse = await compute({ view: reversedView });
   assertEquals(forward.digest, reverse.digest);
@@ -464,6 +469,41 @@ Deno.test("includeRun / includeDefinition default to true", () => {
   assertEquals(
     includeDefinition({ artifacts: ["plan"], includeDefinition: false }),
     false,
+  );
+});
+
+Deno.test("computeApprovalSubjectContract: omitted defaults normalize and meaningful changes differ", async () => {
+  const omitted = await computeApprovalSubjectContract({
+    gateId: "gate",
+    transition: "ship",
+    subject: { artifacts: ["plan"] },
+  });
+  const explicit = await computeApprovalSubjectContract({
+    gateId: "gate",
+    transition: "ship",
+    subject: {
+      artifacts: ["plan"],
+      evidence: [],
+      includeRun: true,
+      includeDefinition: true,
+    },
+  });
+  assertEquals(omitted, explicit);
+  assertNotEquals(
+    omitted.digest,
+    (await computeApprovalSubjectContract({
+      gateId: "gate",
+      transition: "ship",
+      subject: { artifacts: ["plan"], includeRun: false },
+    })).digest,
+  );
+  assertNotEquals(
+    omitted.digest,
+    (await computeApprovalSubjectContract({
+      gateId: "gate",
+      transition: "hold",
+      subject: { artifacts: ["plan"] },
+    })).digest,
   );
 });
 

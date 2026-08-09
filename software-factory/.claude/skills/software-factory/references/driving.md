@@ -305,6 +305,13 @@ queries together.
 The human approves the **record**, not your recollection of it. Before
 presenting a pending `human-approval` gate:
 
+0. Read that bound gate's `attributes.approvalGates[].presentations[]` from the
+   freshly refreshed status record. Present its current digest/manifest,
+   previous classification, and deterministic record diffs verbatim. This is
+   the authoritative comparison; never hand-diff payloads, select an approval
+   by timestamp/read order, or replace an unavailable historical resource
+   version with latest-by-name data. Keep unavailable or malformed history
+   explicit.
 1. From `contextManifest`, take every recorded entry with role `subject`,
    plus the current stage's recorded `own` artifacts (e.g. the review
    findings about the subject).

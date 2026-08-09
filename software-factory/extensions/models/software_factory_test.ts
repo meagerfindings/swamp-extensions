@@ -21,6 +21,10 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { Environment } from "cel-js";
+import { canonicalJson, sha256Hex } from "./_lib/approval_subject.ts";
+import { buildCelContext } from "./_lib/gates.ts";
+import type { GateContext } from "./_lib/gates.ts";
+import { loadRunView } from "./_lib/run_data.ts";
 import { model } from "./software_factory.ts";
 
 // ---------------------------------------------------------------------------
@@ -1620,7 +1624,9 @@ Deno.test("approval records are work-item- and cycle-scoped envelopes", async ()
  * change-request evidence. Everything else is unchanged, so any behavior
  * difference in these tests is attributable to the binding alone.
  */
-function boundDefinition(): Record<string, unknown> {
+function boundDefinition(
+  subject?: Record<string, unknown>,
+): Record<string, unknown> {
   const def = fixtureDefinition();
   const stages = def.stages as Record<string, unknown>[];
   // Move `change-request` evidence onto the review stage so one subject can
@@ -1633,7 +1639,16 @@ function boundDefinition(): Record<string, unknown> {
       schema: {
         type: "object",
         required: ["summary"],
-        properties: { summary: { type: "string" } },
+        properties: {
+          summary: { type: "string" },
+          details: {
+            type: "object",
+            properties: {
+              "a/b~c": { type: "string" },
+              steps: { type: "array", items: { type: "string" } },
+            },
+          },
+        },
       },
     },
   ];
@@ -1657,7 +1672,10 @@ function boundDefinition(): Record<string, unknown> {
     type: "human-approval",
     config: {
       id: "plan-approval",
-      subject: { artifacts: ["approval-input"], evidence: ["change-request"] },
+      subject: subject ?? {
+        artifacts: ["approval-input"],
+        evidence: ["change-request"],
+      },
     },
   };
   return def;
@@ -1692,6 +1710,15 @@ async function reachBoundReview(harness: Harness, summary = "build the thing") {
 
 function approvalRecord(harness: Harness): Record<string, unknown> {
   return latest(harness, "approval-TEST-1-plan-approval");
+}
+
+async function approvalPresentation(
+  harness: Harness,
+): Promise<Record<string, unknown>> {
+  await model.methods.status.execute({ workItem: WI }, harness.context);
+  const gate = (statusJson(harness).approvalGates as Record<string, unknown>[])
+    .find((entry) => entry.gateId === "plan-approval")!;
+  return (gate.presentations as Record<string, unknown>[])[0];
 }
 
 Deno.test("approve (bound): records the subject digest, manifest, and algorithm", async () => {
@@ -1918,7 +1945,20 @@ Deno.test("reject (bound): approval of the same digest stays blocked until the s
   assertEquals(gate.satisfied, false);
   assertEquals(gate.approvals, 1);
   assertEquals(gate.rejection, { actor: "adam", note: "missing coverage" });
+});
 
+Deno.test("reject (bound): changing the subject drops a prior rejection", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.reject.execute(
+    {
+      workItem: WI,
+      gateId: "plan-approval",
+      actor: "adam",
+      note: "missing coverage",
+    },
+    harness.context,
+  );
   await model.methods.record_artifact.execute(
     {
       workItem: WI,
@@ -1986,6 +2026,15 @@ Deno.test("bound gates fail closed against legacy unbound approvals", async () =
   assertEquals(record.actor, "legacy-human");
   assertEquals(record.subjectStatus, undefined);
   assertEquals(record.subject, undefined);
+  const presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).status,
+    "unavailable",
+  );
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "unavailable",
+  );
 });
 
 Deno.test("unbound gates keep working, for legacy and new approvals alike", async () => {
@@ -2062,6 +2111,16 @@ Deno.test("status: exposes the pending subject digest and manifest", async () =>
   assertEquals(gate.satisfied, false);
   assertEquals(gate.approvals, 0);
   assertEquals(gate.transitions, ["approve"]);
+  const firstPresentation =
+    (gate.presentations as Record<string, unknown>[])[0];
+  assertEquals(
+    (firstPresentation.previous as Record<string, unknown>).status,
+    "none",
+  );
+  assertEquals(
+    (firstPresentation.comparison as Record<string, unknown>).status,
+    "first-approval",
+  );
 
   const subject = gate.subject as Record<string, unknown>;
   assertEquals(subject.algorithm, "sha-256");
@@ -2099,6 +2158,367 @@ Deno.test("status: exposes the pending subject digest and manifest", async () =>
   const afterGate = (after.approvalGates as Record<string, unknown>[])[0];
   assertEquals(afterGate.satisfied, true);
   assertEquals(afterGate.approvals, 1);
+});
+
+Deno.test("status presentation: exact approval then identical and identical-payload rerecord", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  const identity = approvalRecord(harness).comparisonIdentity as Record<
+    string,
+    unknown
+  >;
+  assertEquals(identity.transition, "approve");
+  assertEquals(identity.runEra, latest(harness, "state-TEST-1").startedAt);
+  assertEquals(identity.subjectContractVersion, "approval-subject-contract-v1");
+
+  let presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "identical",
+  );
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).approvalResourceVersion,
+    1,
+  );
+
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: { summary: "build the thing" },
+    },
+    harness.context,
+  );
+  presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "recording-changed-payload-identical",
+  );
+  const records = (presentation.comparison as Record<string, unknown>)
+    .records as Record<string, unknown>[];
+  assertEquals(records[0].status, "recording-changed-payload-identical");
+  assertEquals(records[0].operations, []);
+});
+
+Deno.test("bound approval comparison identity is presentation-only, never gate/CEL-visible", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+
+  const view = await loadRunView(
+    harness.context.dataRepository,
+    harness.context.modelType,
+    harness.context.modelId,
+    WI,
+    WI,
+  );
+  const visible = view.approvals.get("plan-approval")![0] as Record<
+    string,
+    unknown
+  >;
+  assertEquals("comparisonIdentity" in visible, false);
+  assertEquals("resourceVersion" in visible, false);
+
+  const cel = buildCelContext({
+    view,
+    workItem: WI,
+    state: view.state,
+  } as unknown as GateContext);
+  const celApproval = ((cel.approvals as Record<string, unknown>)
+    .plan_approval as Record<string, unknown>[])[0];
+  assertEquals(Object.keys(celApproval).sort(), Object.keys(visible).sort());
+  assertEquals("comparisonIdentity" in celApproval, false);
+  assertEquals("resourceVersion" in celApproval, false);
+
+  const historical = view.approvalHistory.get("plan-approval")![0] as Record<
+    string,
+    unknown
+  >;
+  assertEquals("comparisonIdentity" in historical, true);
+  assertEquals(historical.resourceVersion, 1);
+});
+
+for (
+  const [label, subject] of [
+    [
+      "includeRun:false",
+      {
+        artifacts: ["approval-input"],
+        evidence: ["change-request"],
+        includeRun: false,
+      },
+    ],
+    [
+      "includeDefinition:false",
+      {
+        artifacts: ["approval-input"],
+        evidence: ["change-request"],
+        includeDefinition: false,
+      },
+    ],
+  ] as const
+) {
+  Deno.test(`status presentation: ${label} safely compares absent identity`, async () => {
+    const harness = buildHarness(boundDefinition(subject));
+    await reachBoundReview(harness);
+    await model.methods.approve.execute(
+      { workItem: WI, gateId: "plan-approval", actor: "adam" },
+      harness.context,
+    );
+    const presentation = await approvalPresentation(harness);
+    assertEquals(
+      (presentation.comparison as Record<string, unknown>).status,
+      "identical",
+    );
+  });
+}
+
+Deno.test("status presentation: any detectable approval-history gap is unavailable before selection", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "exact-v1" },
+    harness.context,
+  );
+  const wrongScope = structuredClone(approvalRecord(harness));
+  (wrongScope.comparisonIdentity as Record<string, unknown>).transition =
+    "wrong-scope";
+  await harness.context.writeResource(
+    "approval",
+    "approval-TEST-1-plan-approval",
+    wrongScope,
+  );
+  await harness.context.writeResource(
+    "approval",
+    "approval-TEST-1-plan-approval",
+    wrongScope,
+  );
+  harness.context.dataRepository.listVersions = () => Promise.resolve([1, 3]);
+
+  const presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).status,
+    "unavailable",
+  );
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "unavailable",
+  );
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).approvalResourceVersion,
+    undefined,
+  );
+});
+
+Deno.test("status presentation: nested object/array diff uses stable escaped JSON pointers", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: {
+        summary: "build the thing",
+        details: { "a/b~c": "old", steps: ["one", "two"] },
+      },
+    },
+    harness.context,
+  );
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: {
+        summary: "build the thing",
+        details: { "a/b~c": "new", steps: ["one", "three", "four"] },
+      },
+    },
+    harness.context,
+  );
+  const presentation = await approvalPresentation(harness);
+  const records = (presentation.comparison as Record<string, unknown>)
+    .records as Record<string, unknown>[];
+  assertEquals(records[0].operations, [
+    {
+      op: "replace",
+      path: "/details/a~1b~0c",
+      previous: "old",
+      current: "new",
+    },
+    {
+      op: "replace",
+      path: "/details/steps/1",
+      previous: "two",
+      current: "three",
+    },
+    { op: "add", path: "/details/steps/2", current: "four" },
+  ]);
+});
+
+Deno.test("status presentation: newest exact-scope malformed approval wins by resource version", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "older" },
+    harness.context,
+  );
+  const malformed = structuredClone(approvalRecord(harness));
+  malformed.actor = "newer-with-adversarial-time";
+  // Equal timestamps cannot establish order; immutable resource version does.
+  malformed.decidedAt = approvalRecord(harness).decidedAt;
+  (malformed.subject as Record<string, unknown>).digest = "bad";
+  await harness.context.writeResource(
+    "approval",
+    "approval-TEST-1-plan-approval",
+    malformed,
+  );
+  const presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).status,
+    "malformed",
+  );
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).approvalResourceVersion,
+    2,
+  );
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "malformed",
+  );
+});
+
+for (const mutation of ["outer stageId", "outer cycle", "run era"] as const) {
+  Deno.test(`status presentation: ${mutation} mismatch is malformed`, async () => {
+    const harness = buildHarness(boundDefinition());
+    await reachBoundReview(harness);
+    await model.methods.approve.execute(
+      { workItem: WI, gateId: "plan-approval", actor: "adam" },
+      harness.context,
+    );
+    const record = approvalRecord(harness);
+    if (mutation === "outer stageId") record.stageId = "forged-stage";
+    if (mutation === "outer cycle") record.cycle = 99;
+    if (mutation === "run era") {
+      const subject = record.subject as Record<string, unknown>;
+      const manifest = subject.manifest as Record<string, unknown>;
+      (manifest.run as Record<string, unknown>).era =
+        "2026-01-01T00:00:00.000Z";
+      subject.digest = await sha256Hex(canonicalJson(manifest));
+    }
+
+    const presentation = await approvalPresentation(harness);
+    assertEquals(
+      (presentation.previous as Record<string, unknown>).status,
+      "malformed",
+    );
+    assertEquals(
+      (presentation.comparison as Record<string, unknown>).status,
+      "malformed",
+    );
+  });
+}
+
+Deno.test("status presentation: unavailable exact historical payload never substitutes latest", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  await model.methods.record_artifact.execute(
+    {
+      workItem: WI,
+      name: "approval-input",
+      payload: { summary: "new latest must not substitute" },
+    },
+    harness.context,
+  );
+  const originalGetContent = harness.context.dataRepository.getContent;
+  harness.context.dataRepository.getContent = (
+    type: unknown,
+    modelId: string,
+    name: string,
+    version?: number,
+  ) => {
+    if (name === "artifact-TEST-1-approval-input" && version === 1) {
+      return Promise.resolve(null);
+    }
+    return originalGetContent(type, modelId, name, version);
+  };
+  const presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).status,
+    "unavailable",
+  );
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "unavailable",
+  );
+  const records = (presentation.comparison as Record<string, unknown>)
+    .records as Record<string, unknown>[];
+  assertEquals(records, []);
+});
+
+Deno.test("status presentation: unknown fields in a historical envelope are malformed", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  const historical = harness.store.get("artifact-TEST-1-approval-input")![0];
+  historical.untrustedExtraField = true;
+
+  const presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).status,
+    "malformed",
+  );
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "malformed",
+  );
+});
+
+Deno.test("status presentation: a tampered would-be removed manifest record is malformed", async () => {
+  const harness = buildHarness(boundDefinition());
+  await reachBoundReview(harness);
+  await model.methods.approve.execute(
+    { workItem: WI, gateId: "plan-approval", actor: "adam" },
+    harness.context,
+  );
+  const subject = approvalRecord(harness).subject as Record<string, unknown>;
+  const manifest = subject.manifest as Record<string, unknown>;
+  (manifest.records as Record<string, unknown>[]).push({
+    kind: "artifact",
+    name: "removed-tampered-record",
+    version: 1,
+    stageId: "review",
+    cycle: 1,
+    recordedAt: "2026-01-01T00:00:00.000Z",
+    payloadDigest: "0".repeat(64),
+  });
+
+  const presentation = await approvalPresentation(harness);
+  assertEquals(
+    (presentation.previous as Record<string, unknown>).status,
+    "malformed",
+  );
+  assertEquals(
+    (presentation.comparison as Record<string, unknown>).status,
+    "malformed",
+  );
 });
 
 Deno.test("status: reports stale decisions and an incomplete subject", async () => {

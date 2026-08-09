@@ -145,9 +145,22 @@ export const ApprovalRecordSchema = z.object({
    */
   subjectStatus: z.enum(["bound", "unbound"]).optional(),
   subject: ApprovalSubjectBindingSchema.optional(),
+  /** Exact comparison scope; absent legacy values are never inferred. */
+  comparisonIdentity: z.object({
+    transition: z.string(),
+    runEra: z.string(),
+    subjectContractVersion: z.string(),
+    subjectContractDigest: z.string(),
+  }).optional(),
 });
 
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
+
+/** Preserve the pre-comparison gate/CEL approval contract. */
+function gateVisibleApproval(record: ApprovalRecord): ApprovalRecord {
+  const { comparisonIdentity: _comparisonIdentity, ...visible } = record;
+  return visible;
+}
 
 export const JournalEntrySchema = z.object({
   event: z.string(),
@@ -199,6 +212,7 @@ export {
 
 import {
   APPROVAL_PREFIX,
+  approvalInstance,
   ARTIFACT_PREFIX,
   EVIDENCE_PREFIX,
   STATE_PREFIX,
@@ -253,14 +267,28 @@ export interface ValidationView {
   version: number;
 }
 
+export type VersionedApprovalRecord = ApprovalRecord & {
+  /** Immutable data-resource version, not a timestamp or read-order index. */
+  resourceVersion: number;
+};
+
+export interface ApprovalHistoryIssue {
+  kind: "unavailable" | "gc-gap";
+  reason: string;
+}
+
 export interface RunView {
   state: RunState | null;
   artifacts: Map<string, ArtifactView>;
   evidence: Map<string, EvidenceView>;
   /** target name → latest validation-failure record (cleared or not). */
   validations: Map<string, ValidationView>;
-  /** gateId → every approval record, oldest first. */
+  /** gateId → every gate-visible approval record, in repository read order. */
   approvals: Map<string, ApprovalRecord[]>;
+  /** Presentation-only immutable history, ordered by resource version. */
+  approvalHistory: Map<string, VersionedApprovalRecord[]>;
+  /** History failures/gaps are presentation data and never enter gate/CEL views. */
+  approvalHistoryIssues: Map<string, ApprovalHistoryIssue[]>;
 }
 
 function decode(content: Uint8Array): Record<string, unknown> {
@@ -275,6 +303,7 @@ export async function loadRunView(
   modelType: unknown,
   modelId: string,
   slug: string,
+  expectedWorkItem = slug,
 ): Promise<RunView> {
   const view: RunView = {
     state: null,
@@ -282,6 +311,8 @@ export async function loadRunView(
     evidence: new Map(),
     validations: new Map(),
     approvals: new Map(),
+    approvalHistory: new Map(),
+    approvalHistoryIssues: new Map(),
   };
 
   const stateName = stateInstance(slug);
@@ -378,12 +409,92 @@ export async function loadRunView(
           version,
         );
         if (content !== null) {
-          records.push(ApprovalRecordSchema.parse(decode(content)));
+          const record = ApprovalRecordSchema.parse(decode(content));
+          if (
+            approvalInstance(slug, record.gateId) === name &&
+            record.workItem === expectedWorkItem
+          ) records.push(gateVisibleApproval(record));
         }
       }
       if (records.length > 0) {
         view.approvals.set(records[0].gateId, records);
       }
+
+      const gateId = records[0]?.gateId ?? name.slice(approvalPrefix.length);
+      const issues: ApprovalHistoryIssue[] = [];
+      const history: VersionedApprovalRecord[] = [];
+      if (repo.listVersions === undefined) {
+        issues.push({
+          kind: "unavailable",
+          reason: "data repository does not support immutable approval history",
+        });
+      } else {
+        try {
+          const historyVersions = [
+            ...await repo.listVersions(
+              modelType,
+              modelId,
+              name,
+            ),
+          ].sort((a, b) => a - b);
+          if (
+            historyVersions.length > 0 &&
+            (historyVersions[0] !== 1 ||
+              historyVersions.some((v, i) =>
+                i > 0 && v !== historyVersions[i - 1] + 1
+              ))
+          ) {
+            issues.push({
+              kind: "gc-gap",
+              reason:
+                "immutable approval history has a detectable retained-version gap",
+            });
+          }
+          for (const version of historyVersions) {
+            try {
+              const content = await repo.getContent(
+                modelType,
+                modelId,
+                name,
+                version,
+              );
+              if (content === null) {
+                issues.push({
+                  kind: "unavailable",
+                  reason: `approval resource version ${version} is unavailable`,
+                });
+                continue;
+              }
+              const record = ApprovalRecordSchema.parse(decode(content));
+              if (
+                approvalInstance(slug, record.gateId) !== name ||
+                record.workItem !== expectedWorkItem
+              ) {
+                issues.push({
+                  kind: "unavailable",
+                  reason:
+                    `approval resource version ${version} has mismatched gate/work-item identity`,
+                });
+                continue;
+              }
+              history.push({ ...record, resourceVersion: version });
+            } catch {
+              issues.push({
+                kind: "unavailable",
+                reason:
+                  `approval resource version ${version} could not be read or decoded`,
+              });
+            }
+          }
+        } catch {
+          issues.push({
+            kind: "unavailable",
+            reason: "immutable approval history enumeration failed",
+          });
+        }
+      }
+      if (history.length > 0) view.approvalHistory.set(gateId, history);
+      if (issues.length > 0) view.approvalHistoryIssues.set(gateId, issues);
     }
   }
 

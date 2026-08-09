@@ -20,6 +20,7 @@ import type {
   GateSpec,
   TransitionSpec,
 } from "./definition_schema.ts";
+import { z } from "npm:zod@4.3.6";
 import { transitionsFrom } from "./definition_schema.ts";
 import type { RunState, RunView } from "./run_data.ts";
 import { currentCycle } from "./run_data.ts";
@@ -47,6 +48,42 @@ export const APPROVAL_SUBJECT_VERSION = "approval-subject-v1";
 
 /** Digest algorithm identifier recorded alongside every computed digest. */
 export const APPROVAL_SUBJECT_ALGORITHM = "sha-256";
+
+/** Comparison-scope contract. Independent of recorded payload identities. */
+export const APPROVAL_SUBJECT_CONTRACT_VERSION = "approval-subject-contract-v1";
+
+export interface ApprovalSubjectContract {
+  version: string;
+  digest: string;
+}
+
+/**
+ * Stable identity for selecting a previous approval to compare with. It binds
+ * the exact gate/transition and canonical selector contract, but deliberately
+ * excludes the selected records and their versions/content.
+ */
+export async function computeApprovalSubjectContract(opts: {
+  gateId: string;
+  transition: string;
+  subject: ApprovalSubjectSpec;
+}): Promise<ApprovalSubjectContract> {
+  const contract = {
+    version: APPROVAL_SUBJECT_CONTRACT_VERSION,
+    gateId: opts.gateId,
+    transition: opts.transition,
+    subject: {
+      artifacts: opts.subject.artifacts ?? [],
+      evidence: opts.subject.evidence ?? [],
+      includeRun: includeRun(opts.subject),
+      includeDefinition: includeDefinition(opts.subject),
+    },
+    manifestVersion: APPROVAL_SUBJECT_VERSION,
+  };
+  return {
+    version: APPROVAL_SUBJECT_CONTRACT_VERSION,
+    digest: await sha256Hex(canonicalJson(contract)),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic canonical JSON
@@ -165,6 +202,38 @@ export interface ApprovalSubjectManifest {
     version: number;
   };
   records: SubjectRecordIdentity[];
+}
+
+const SubjectRecordIdentitySchema = z.strictObject({
+  kind: z.enum(["artifact", "evidence"]),
+  name: z.string(),
+  version: z.number().int().positive(),
+  stageId: z.string(),
+  cycle: z.number().int().positive(),
+  recordedAt: z.string(),
+  payloadDigest: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+export const ApprovalSubjectManifestSchema = z.strictObject({
+  manifestVersion: z.literal(APPROVAL_SUBJECT_VERSION),
+  gate: z.strictObject({ id: z.string() }),
+  workItem: z.string(),
+  run: z.strictObject({
+    stageId: z.string(),
+    cycle: z.number().int().positive(),
+    era: z.string(),
+  }).optional(),
+  definition: z.strictObject({
+    name: z.string(),
+    version: z.number().int().positive(),
+  }).optional(),
+  records: z.array(SubjectRecordIdentitySchema),
+});
+
+export function parseApprovalSubjectManifest(
+  value: unknown,
+): ApprovalSubjectManifest {
+  return ApprovalSubjectManifestSchema.parse(value);
 }
 
 export interface ApprovalSubject {

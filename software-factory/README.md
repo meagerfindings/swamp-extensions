@@ -146,7 +146,16 @@ select the records in the gate:
 ```
 
 `status.approvalGates` exposes whether each gate is bound, its current digest
-and manifest, missing selected records, and stale decisions. `approve` and
+and manifest, missing selected records, and stale decisions. Each bound gate's
+`presentations` array is the actionable review source, with one entry per
+transition (each entry starts with `transition`): it includes the full
+current manifest and subject-contract digest, selects the prior approval by
+highest immutable approval resource version within the exact transition/run
+era/contract scope, and loads every prior payload by its exact recorded
+resource version. It classifies first, identical, identical-payload re-record,
+changed, unavailable legacy/history, and malformed-history cases and emits an
+untruncated deterministic JSON-pointer diff. Drivers should present this value
+instead of hand-diffing payloads or substituting latest-by-name data. `approve` and
 `reject` refuse an incomplete subject and compute the digest themselves. Bound
 gates fail closed against legacy unbound records; unbound gates continue to
 accept legacy decisions. Rejections block only the exact matching digest.

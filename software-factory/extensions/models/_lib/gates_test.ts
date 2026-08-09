@@ -121,6 +121,8 @@ function makeContext(opts?: {
     evidence: new Map(opts?.evidence ?? []),
     validations: new Map(),
     approvals: new Map(opts?.approvals ?? []),
+    approvalHistory: new Map(),
+    approvalHistoryIssues: new Map(),
   };
   return {
     args: ARGS,
@@ -1086,6 +1088,27 @@ Deno.test("buildCelContext: snake-cases names and exposes state", () => {
   assert("plan_review" in (cel.artifacts as Record<string, unknown>));
   assertEquals((cel.state as { stageId: string }).stageId, "review");
   assertEquals(cel.workItem, "TEST-1");
+});
+
+Deno.test("buildCelContext: approvals retain the exact bare ApprovalRecord shape", () => {
+  const record = approval({
+    decision: "approved",
+    comparisonIdentity: {
+      transition: "ship",
+      runEra: "2026-06-11T10:00:00.000Z",
+      subjectContractVersion: "approval-subject-contract-v1",
+      subjectContractDigest: "a".repeat(64),
+    },
+  });
+  const { comparisonIdentity: _comparisonIdentity, ...gateVisible } = record;
+  const cel = buildCelContext(makeContext({
+    approvals: [["ship-approval", [gateVisible]]],
+  }));
+  const approvals = cel.approvals as Record<string, unknown>;
+  const exposed = (approvals.ship_approval as Record<string, unknown>[])[0];
+  assertEquals(Object.keys(exposed).sort(), Object.keys(gateVisible).sort());
+  assertEquals("comparisonIdentity" in exposed, false);
+  assertEquals("resourceVersion" in exposed, false);
 });
 
 // ---------------------------------------------------------------------------

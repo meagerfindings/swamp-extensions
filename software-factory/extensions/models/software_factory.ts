@@ -85,9 +85,13 @@ import {
 import type { ApprovalSubject } from "./_lib/approval_subject.ts";
 import {
   approvalGatesInScope,
+  canonicalJson,
   computeApprovalSubject,
+  computeApprovalSubjectContract,
   describeSubject,
+  parseApprovalSubjectManifest,
   resolveSubjectSpec,
+  sha256Hex,
 } from "./_lib/approval_subject.ts";
 import type { BindingEnvironmentLike } from "./_lib/bindings.ts";
 import { prepareBindingEnvironment, resolveBindings } from "./_lib/bindings.ts";
@@ -239,12 +243,14 @@ async function definitionHash(args: FactoryArguments): Promise<string> {
 async function viewFor(
   context: Ctx,
   slug: string,
+  workItem: string,
 ): Promise<RunView> {
   return await loadRunView(
     context.dataRepository,
     context.modelType,
     context.modelId,
     slug,
+    workItem,
   );
 }
 
@@ -892,6 +898,59 @@ interface ApprovalGateStatus {
     subjectStatus: string;
     digest?: string;
   }[];
+  /** Actionable, deterministic comparison with the latest exact-scope approval. */
+  presentations?: ApprovalPresentation[];
+}
+
+interface PresentedRecord {
+  kind: "artifact" | "evidence";
+  name: string;
+  previous?: Record<string, unknown>;
+  current?: Record<string, unknown>;
+  status:
+    | "identical"
+    | "recording-changed-payload-identical"
+    | "changed"
+    | "added"
+    | "removed"
+    | "unavailable";
+  operations: JsonPointerOperation[];
+}
+
+interface JsonPointerOperation {
+  op: "add" | "remove" | "replace";
+  path: string;
+  previous?: unknown;
+  current?: unknown;
+}
+
+interface ApprovalPresentation {
+  transition: string;
+  current: {
+    digest: string;
+    algorithm: string;
+    manifestVersion: string;
+    manifest: Record<string, unknown>;
+    subjectContractVersion: string;
+    subjectContractDigest: string;
+  };
+  previous: {
+    status: "none" | "available" | "unavailable" | "malformed";
+    approvalResourceVersion?: number;
+    digest?: string;
+    manifest?: Record<string, unknown>;
+    reason?: string;
+  };
+  comparison: {
+    status:
+      | "first-approval"
+      | "identical"
+      | "recording-changed-payload-identical"
+      | "changed"
+      | "unavailable"
+      | "malformed";
+    records: PresentedRecord[];
+  };
 }
 
 /**
@@ -1001,9 +1060,405 @@ async function buildApprovalSubjects(
           subjectStatus: r.subjectStatus ?? "unbound",
           digest: r.subject?.digest,
         })),
+      presentations: await Promise.all(
+        transitionNames.map(async (transition) => {
+          const contract = await computeApprovalSubjectContract({
+            gateId,
+            transition,
+            subject: spec,
+          });
+          return await buildApprovalPresentation(
+            context,
+            view,
+            workItem,
+            state,
+            gateId,
+            transition,
+            spec,
+            current,
+            contract,
+          );
+        }),
+      ),
     });
   }
   return out;
+}
+
+async function buildApprovalPresentation(
+  context: Ctx,
+  view: RunView,
+  workItem: string,
+  state: RunState,
+  gateId: string,
+  transition: string,
+  spec: ApprovalSubjectSpec,
+  current: ApprovalSubject,
+  contract: { version: string; digest: string },
+): Promise<ApprovalPresentation> {
+  const base: ApprovalPresentation["current"] = {
+    digest: current.digest,
+    algorithm: current.algorithm,
+    manifestVersion: current.manifest.manifestVersion,
+    manifest: current.manifest as unknown as Record<string, unknown>,
+    subjectContractVersion: contract.version,
+    subjectContractDigest: contract.digest,
+  };
+  const historyIssues = view.approvalHistoryIssues.get(gateId) ?? [];
+  const historyFailure = historyIssues[0];
+  if (historyFailure !== undefined) {
+    return {
+      transition,
+      current: base,
+      previous: { status: "unavailable", reason: historyFailure.reason },
+      comparison: { status: "unavailable", records: [] },
+    };
+  }
+  const candidates = (view.approvalHistory.get(gateId) ?? []).filter((record) =>
+    record.decision === "approved" && record.workItem === workItem &&
+    record.comparisonIdentity?.transition === transition &&
+    record.comparisonIdentity.runEra === state.startedAt &&
+    record.comparisonIdentity.subjectContractVersion === contract.version &&
+    record.comparisonIdentity.subjectContractDigest === contract.digest
+  ).sort((a, b) => b.resourceVersion - a.resourceVersion);
+  const selected = candidates[0];
+  if (selected === undefined) {
+    const legacy = (view.approvalHistory.get(gateId) ?? []).some((record) =>
+      record.decision === "approved" && record.comparisonIdentity === undefined
+    );
+    const historyUnavailable = historyIssues.some((issue) =>
+      issue.kind === "unavailable" || issue.kind === "gc-gap"
+    );
+    const unavailable = legacy || historyUnavailable;
+    return {
+      transition,
+      current: base,
+      previous: unavailable
+        ? {
+          status: "unavailable",
+          reason: historyIssues[0]?.reason ??
+            "previous approval lacks exact comparison identity",
+        }
+        : { status: "none" },
+      comparison: {
+        status: unavailable ? "unavailable" : "first-approval",
+        records: [],
+      },
+    };
+  }
+
+  const malformed = await validatePreviousSubject(
+    selected,
+    workItem,
+    gateId,
+    spec,
+    current,
+  );
+  if (malformed !== undefined) {
+    return {
+      transition,
+      current: base,
+      previous: {
+        status: "malformed",
+        approvalResourceVersion: selected.resourceVersion,
+        reason: malformed,
+      },
+      comparison: { status: "malformed", records: [] },
+    };
+  }
+  const previousSubject = selected.subject!;
+  const previousManifest = previousSubject.manifest;
+  const previousRecords = previousManifest.records as Record<string, unknown>[];
+  const previousPayloads = new Map<string, unknown>();
+  for (const previousRecord of previousRecords) {
+    const loaded = await exactPayload(context, workItem, previousRecord);
+    if (loaded.status !== "available") {
+      return {
+        transition,
+        current: base,
+        previous: {
+          status: loaded.status,
+          approvalResourceVersion: selected.resourceVersion,
+          reason: loaded.reason,
+        },
+        comparison: { status: loaded.status, records: [] },
+      };
+    }
+    previousPayloads.set(
+      `${previousRecord.kind}:${previousRecord.name}`,
+      loaded.payload,
+    );
+  }
+  const records: PresentedRecord[] = [];
+  const previousByKey = new Map(
+    previousRecords.map((r) => [`${r.kind}:${r.name}`, r]),
+  );
+  for (const currentRecord of current.manifest.records) {
+    const key = `${currentRecord.kind}:${currentRecord.name}`;
+    const previousRecord = previousByKey.get(key);
+    if (previousRecord === undefined) {
+      records.push({
+        kind: currentRecord.kind,
+        name: currentRecord.name,
+        current: currentRecord as unknown as Record<string, unknown>,
+        status: "added",
+        operations: [],
+      });
+      continue;
+    }
+    previousByKey.delete(key);
+    const currentView = currentRecord.kind === "artifact"
+      ? view.artifacts.get(currentRecord.name)?.latest
+      : view.evidence.get(currentRecord.name)?.latest;
+    const operations = jsonPointerDiff(
+      previousPayloads.get(key),
+      currentView?.payload,
+    );
+    const samePayload =
+      previousRecord.payloadDigest === currentRecord.payloadDigest;
+    const sameRecording =
+      canonicalJson(previousRecord) === canonicalJson(currentRecord);
+    records.push({
+      kind: currentRecord.kind,
+      name: currentRecord.name,
+      previous: previousRecord,
+      current: currentRecord as unknown as Record<string, unknown>,
+      status: sameRecording
+        ? "identical"
+        : samePayload
+        ? "recording-changed-payload-identical"
+        : "changed",
+      operations,
+    });
+  }
+  for (const previousRecord of previousRecords) {
+    const key = `${previousRecord.kind}:${previousRecord.name}`;
+    if (!previousByKey.has(key)) continue;
+    records.push({
+      kind: previousRecord.kind as "artifact" | "evidence",
+      name: previousRecord.name as string,
+      previous: previousRecord,
+      status: "removed",
+      operations: [],
+    });
+  }
+  const statuses = records.map((r) => r.status);
+  const comparisonStatus = previousSubject.digest === current.digest
+    ? "identical"
+    : statuses.every((s) =>
+        s === "identical" || s === "recording-changed-payload-identical"
+      )
+    ? "recording-changed-payload-identical"
+    : "changed";
+  return {
+    transition,
+    current: base,
+    previous: {
+      status: "available",
+      approvalResourceVersion: selected.resourceVersion,
+      digest: previousSubject.digest,
+      manifest: previousManifest,
+    },
+    comparison: { status: comparisonStatus, records },
+  };
+}
+
+async function validatePreviousSubject(
+  record: ApprovalRecord,
+  workItem: string,
+  gateId: string,
+  spec: ApprovalSubjectSpec,
+  current: ApprovalSubject,
+): Promise<string | undefined> {
+  const subject = record.subject;
+  if (record.subjectStatus !== "bound" || subject === undefined) {
+    return "exact-scope approval has no bound subject";
+  }
+  if (!/^[0-9a-f]{64}$/.test(subject.digest)) return "invalid subject digest";
+  if (subject.algorithm !== current.algorithm) {
+    return "unsupported subject algorithm";
+  }
+  if (subject.manifestVersion !== subject.manifest.manifestVersion) {
+    return "subject manifest version binding is inconsistent";
+  }
+  try {
+    const manifest = parseApprovalSubjectManifest(subject.manifest);
+    if (manifest.workItem !== workItem || manifest.gate.id !== gateId) {
+      return "subject manifest gate/work-item identity is inconsistent";
+    }
+    if (
+      manifest.run !== undefined &&
+      (record.stageId !== manifest.run.stageId ||
+        record.cycle !== manifest.run.cycle ||
+        record.comparisonIdentity?.runEra !== manifest.run.era ||
+        manifest.run.era !== current.manifest.run?.era)
+    ) {
+      return "approval envelope and subject manifest run identity are inconsistent";
+    }
+    if (
+      canonicalJson(manifest.run ?? null) !==
+        canonicalJson(current.manifest.run ?? null)
+    ) {
+      return "subject manifest run identity is inconsistent";
+    }
+    if (
+      canonicalJson(manifest.definition ?? null) !==
+        canonicalJson(current.manifest.definition ?? null)
+    ) return "subject manifest definition identity is inconsistent";
+    const expected = [
+      ...(spec.artifacts ?? []).map((name) => `artifact:${name}`),
+      ...(spec.evidence ?? []).map((name) => `evidence:${name}`),
+    ];
+    const actual = manifest.records.map((entry) =>
+      `${entry.kind}:${entry.name}`
+    );
+    if (
+      new Set(actual).size !== actual.length ||
+      canonicalJson(actual) !== canonicalJson(expected)
+    ) {
+      return "subject manifest record selection/order is inconsistent";
+    }
+    const canonical = canonicalJson(manifest);
+    if (await sha256Hex(canonical) !== subject.digest) {
+      return "subject digest does not match manifest";
+    }
+  } catch {
+    return "subject manifest is not canonical JSON";
+  }
+  return undefined;
+}
+
+async function exactPayload(
+  context: Ctx,
+  workItem: string,
+  identity: Record<string, unknown>,
+): Promise<
+  | { status: "available"; payload: unknown }
+  | { status: "unavailable" | "malformed"; reason: string }
+> {
+  const kind = identity.kind;
+  const name = identity.name;
+  const version = identity.version;
+  if (
+    (kind !== "artifact" && kind !== "evidence") || typeof name !== "string" ||
+    typeof version !== "number"
+  ) {
+    return {
+      status: "malformed",
+      reason: "historical manifest record identity is malformed",
+    };
+  }
+  const instance = kind === "artifact"
+    ? artifactInstance(workItemSlug(workItem), name)
+    : evidenceInstance(workItemSlug(workItem), name);
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await context.dataRepository.getContent(
+      context.modelType,
+      context.modelId,
+      instance,
+      version,
+    );
+  } catch {
+    return {
+      status: "unavailable",
+      reason:
+        `exact historical ${kind} '${name}' resource version ${version} could not be read`,
+    };
+  }
+  if (bytes === null) {
+    return {
+      status: "unavailable",
+      reason:
+        `exact historical ${kind} '${name}' resource version ${version} is unavailable`,
+    };
+  }
+  try {
+    const decoded = JSON.parse(new TextDecoder().decode(bytes));
+    const envelope = kind === "artifact"
+      ? ArtifactEnvelopeSchema.strict().parse(decoded)
+      : EvidenceEnvelopeSchema.strict().parse(decoded);
+    if (
+      envelope.name !== name || envelope.workItem !== workItem ||
+      envelope.stageId !== identity.stageId ||
+      envelope.cycle !== identity.cycle ||
+      envelope.recordedAt !== identity.recordedAt ||
+      await sha256Hex(canonicalJson(envelope.payload)) !==
+        identity.payloadDigest
+    ) {
+      return {
+        status: "malformed",
+        reason:
+          `exact historical ${kind} '${name}' envelope identity or payload digest is inconsistent`,
+      };
+    }
+    return { status: "available", payload: envelope.payload };
+  } catch {
+    return {
+      status: "malformed",
+      reason: `exact historical ${kind} '${name}' envelope is malformed`,
+    };
+  }
+}
+
+function jsonPointerDiff(
+  previous: unknown,
+  current: unknown,
+): JsonPointerOperation[] {
+  const out: JsonPointerOperation[] = [];
+  diffAt(previous, current, "", out);
+  return out;
+}
+
+function diffAt(
+  previous: unknown,
+  current: unknown,
+  path: string,
+  out: JsonPointerOperation[],
+): void {
+  if (canonicalJson(previous) === canonicalJson(current)) return;
+  if (isPlainObject(previous) && isPlainObject(current)) {
+    const previousKeys = Object.keys(previous).sort();
+    const currentKeys = Object.keys(current).sort();
+    for (const key of currentKeys) {
+      const child = `${path}/${escapePointer(key)}`;
+      if (!(key in previous)) {
+        out.push({ op: "add", path: child, current: current[key] });
+      } else diffAt(previous[key], current[key], child, out);
+    }
+    for (const key of previousKeys) {
+      if (!(key in current)) {
+        out.push({
+          op: "remove",
+          path: `${path}/${escapePointer(key)}`,
+          previous: previous[key],
+        });
+      }
+    }
+    return;
+  }
+  if (Array.isArray(previous) && Array.isArray(current)) {
+    const common = Math.min(previous.length, current.length);
+    for (let i = 0; i < common; i++) {
+      diffAt(previous[i], current[i], `${path}/${i}`, out);
+    }
+    for (let i = common; i < current.length; i++) {
+      out.push({ op: "add", path: `${path}/${i}`, current: current[i] });
+    }
+    for (let i = previous.length - 1; i >= current.length; i--) {
+      out.push({ op: "remove", path: `${path}/${i}`, previous: previous[i] });
+    }
+    return;
+  }
+  out.push({ op: "replace", path, previous, current });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function escapePointer(value: string): string {
+  return value.replaceAll("~", "~0").replaceAll("/", "~1");
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,7 +1485,7 @@ async function checkState(
   context: CheckCtx,
   workItem: string,
 ): Promise<RunState | null> {
-  const view = await viewFor(context, workItemSlug(workItem));
+  const view = await viewFor(context, workItemSlug(workItem), workItem);
   return view.state;
 }
 
@@ -1232,7 +1687,7 @@ export const model = {
           return { pass: true };
         }
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         if (view.state === null) return { pass: true };
         const stage = findStage(args, view.state.stageId);
         if (stage === undefined) return { pass: true };
@@ -1273,7 +1728,7 @@ export const model = {
         } catch {
           return { pass: true };
         }
-        const view = await viewFor(context, workItemSlug(workItem));
+        const view = await viewFor(context, workItemSlug(workItem), workItem);
         if (view.state === null) return { pass: true };
         const stage = findStage(args, view.state.stageId);
         if (stage === undefined) return { pass: true };
@@ -1353,7 +1808,7 @@ export const model = {
 
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         if (view.state !== null) {
           throw new Error(
             `Work item '${workItem}' already has a run (stage '${view.state.stageId}'). ` +
@@ -1422,7 +1877,7 @@ export const model = {
         }
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         const previous = view.state;
 
         const initial = initialStage(args);
@@ -1491,7 +1946,7 @@ export const model = {
         const { args } = await loadFactoryArgs(context);
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         const state = requireState(view, workItem);
         const handles = await noteDefinitionDrift(
           context,
@@ -1631,7 +2086,7 @@ export const model = {
         const { args } = await loadFactoryArgs(context);
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         const state = requireState(view, workItem);
         const handles = await noteDefinitionDrift(
           context,
@@ -1763,7 +2218,7 @@ export const model = {
         const { args } = await loadFactoryArgs(context);
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         const state = requireState(view, workItem);
         const handles = await noteDefinitionDrift(
           context,
@@ -1883,7 +2338,7 @@ export const model = {
         const { args } = await loadFactoryArgs(context);
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         const state = requireState(view, workItem);
         const handles = await noteDefinitionDrift(
           context,
@@ -2040,7 +2495,7 @@ export const model = {
         const { args } = await loadFactoryArgs(context);
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         const state = requireState(view, workItem);
         const handles = await noteDefinitionDrift(
           context,
@@ -2189,7 +2644,7 @@ export const model = {
 
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         if (view.state === null) {
           context.logger.info(
             "No run for '{workItem}'. Run 'start' first.",
@@ -2249,7 +2704,7 @@ export const model = {
       ) => {
         const workItem = methodArgs.workItem;
         const slug = workItemSlug(workItem);
-        const view = await viewFor(context, slug);
+        const view = await viewFor(context, slug, workItem);
         requireState(view, workItem);
 
         // The definition only supplies cosmetic context (the reviews map);
@@ -2359,7 +2814,7 @@ async function recordDecision(
   const { args } = await loadFactoryArgs(context);
   const workItem = decision.workItem;
   const slug = workItemSlug(workItem);
-  const view = await viewFor(context, slug);
+  const view = await viewFor(context, slug, workItem);
   const state = requireState(view, workItem);
 
   const isCycleOverride = decision.gateId.startsWith(CYCLE_OVERRIDE_PREFIX);
@@ -2410,6 +2865,13 @@ async function recordDecision(
   const subject = isOverride
     ? undefined
     : await subjectForDecision(context, args, state, view, workItem, decision);
+  const subjectContract = subject === undefined
+    ? undefined
+    : await computeApprovalSubjectContract({
+      gateId: decision.gateId,
+      transition: subject.transition,
+      subject: subject.spec,
+    });
 
   const record: ApprovalRecord = {
     gateId: decision.gateId,
@@ -2429,6 +2891,12 @@ async function recordDecision(
         manifest: subject.manifest as unknown as Record<string, unknown>,
       }
       : undefined,
+    comparisonIdentity: subjectContract === undefined ? undefined : {
+      transition: subject!.transition,
+      runEra: state.startedAt,
+      subjectContractVersion: subjectContract.version,
+      subjectContractDigest: subjectContract.digest,
+    },
   };
   handles.push(
     await context.writeResource(
@@ -2565,7 +3033,10 @@ async function subjectForDecision(
   view: RunView,
   workItem: string,
   decision: { gateId: string; transition?: string },
-): Promise<(ApprovalSubject & { spec: ApprovalSubjectSpec }) | undefined> {
+): Promise<
+  | (ApprovalSubject & { spec: ApprovalSubjectSpec; transition: string })
+  | undefined
+> {
   let inScope = approvalGatesInScope(args, state.stageId, decision.gateId);
 
   if (decision.transition !== undefined) {
@@ -2621,7 +3092,10 @@ async function subjectForDecision(
         `Record the subject first — an approval must name what it approves.`,
     );
   }
-  return { ...computed, spec };
+  // Comparison identity is intentionally exact-transition even where existing
+  // authorization semantics allow one identical subject to gate siblings.
+  const transition = decision.transition ?? inScope[0].transition.name;
+  return { ...computed, spec, transition };
 }
 
 export { celName, workItemSlug };
